@@ -230,6 +230,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             passive_max_replies=proactive_cfg.passive_reply_limit,
         )
         self._latest_group_event: dict[str, dict[str, Any]] = {}
+        self._quote_msg_ids: dict[str, None] = {}       # @-mentioned group msg_ids that should quote source
+        self._proactive_msg_ids: dict[str, None] = {}   # proactive group msg_ids that must send without msg_id/quote
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     # ── Properties ──
@@ -956,6 +958,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         }
 
         if mentioned:
+            self._mark_quote_msg_id(msg_id)
             self.proactive_judge.cancel_debounce(group_openid)
             await self._dispatch_group_to_main(
                 d, msg_id, clean_text, member, timestamp, proactive_hint=None
@@ -988,6 +991,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             role="user",
             attachments_summary=att_summary,
         )
+        self._mark_quote_msg_id(msg_id)
         self.proactive_judge.cancel_debounce(group_openid)
         await self._dispatch_group_to_main(
             d, msg_id, clean_text, member, timestamp, proactive_hint=None
@@ -1018,6 +1022,20 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             proactive_hint=hint,
         )
 
+    def _mark_quote_msg_id(self, msg_id: str) -> None:
+        if not msg_id:
+            return
+        self._quote_msg_ids[msg_id] = None
+        if len(self._quote_msg_ids) > 512:
+            self._quote_msg_ids.pop(next(iter(self._quote_msg_ids)))
+
+    def _mark_proactive_msg_id(self, msg_id: str) -> None:
+        if not msg_id:
+            return
+        self._proactive_msg_ids[msg_id] = None
+        if len(self._proactive_msg_ids) > 512:
+            self._proactive_msg_ids.pop(next(iter(self._proactive_msg_ids)))
+
     async def _dispatch_group_to_main(
         self,
         d: dict[str, Any],
@@ -1029,6 +1047,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         proactive_hint: Optional[str],
     ) -> None:
         group_openid = str(d.get("group_openid", ""))
+        if proactive_hint:
+            self._mark_proactive_msg_id(msg_id)
         prior_entries = self.group_window.consume_for_main(group_openid, exclude_msg_id=msg_id)
         parts: list[str] = []
         if proactive_hint:
@@ -1732,11 +1752,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         Automatically falls back to proactive send (omitting ``msg_id``) when
         the passive reply window has expired or reached its reply cap.
         """
-        effective_reply_to, fallback_reason = self.reply_limiter.resolve_reply_to(reply_to)
-        if fallback_reason:
-            logger.info("[%s] %s — sending proactively to %s:%s", self._log_tag, fallback_reason, chat_type, target_id)
-        self._next_msg_seq(effective_reply_to or target_id)
-        body = self._build_text_body(content, effective_reply_to)
+        # Proactive group replies omit msg_id completely so QQ renders a normal
+        # standalone message instead of quoting the trigger message.
+        if reply_to and reply_to in self._proactive_msg_ids:
+            effective_reply_to, fallback_reason = None, ""
+        else:
+            effective_reply_to, fallback_reason = self.reply_limiter.resolve_reply_to(reply_to)
+            if fallback_reason:
+                logger.info("[%s] %s — sending proactively to %s:%s", self._log_tag, fallback_reason, chat_type, target_id)
+        quote_ref = effective_reply_to if (effective_reply_to and effective_reply_to in self._quote_msg_ids) else None
+        body = self._build_text_body(content, effective_reply_to, quote_ref=quote_ref)
         if effective_reply_to:
             body["msg_id"] = effective_reply_to
         if keyboard is not None:
@@ -1841,14 +1866,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             chat_id, content, build_update_prompt_keyboard(), reply_to=self._last_msg_id.get(chat_id)
         )
 
-    def _build_text_body(self, content: str, reply_to: Optional[str] = None) -> dict[str, Any]:
+    def _build_text_body(
+        self, content: str, reply_to: Optional[str] = None, *, quote_ref: Optional[str] = None,
+    ) -> dict[str, Any]:
         msg_seq = self._next_msg_seq(reply_to or "default")
         text = content[: self.MAX_MESSAGE_LENGTH]
         if self._markdown_support:
             return {"markdown": {"content": text}, "msg_type": MSG_TYPE_MARKDOWN, "msg_seq": msg_seq}
         body: dict[str, Any] = {"content": text, "msg_type": MSG_TYPE_TEXT, "msg_seq": msg_seq}
-        if reply_to:
-            body["message_reference"] = {"message_id": reply_to}
+        if quote_ref:
+            body["message_reference"] = {"message_id": quote_ref}
         return body
 
     # ── Native media sending ──
@@ -1910,7 +1937,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 "msg_type": MSG_TYPE_MEDIA, "media": {"file_info": file_info}, "msg_seq": self._next_msg_seq(chat_id)}
             if caption:
                 body["content"] = caption[: self.MAX_MESSAGE_LENGTH]
-            if reply_to:
+            if reply_to and reply_to not in self._proactive_msg_ids:
                 body["msg_id"] = reply_to
             return await self._post_message(self._messages_path(chat_type, chat_id), body)
         except UploadDailyLimitExceededError as exc:
