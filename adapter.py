@@ -1049,17 +1049,25 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         group_openid = str(d.get("group_openid", ""))
         if proactive_hint:
             self._mark_proactive_msg_id(msg_id)
-        prior_entries = self.group_window.consume_for_main(group_openid, exclude_msg_id=msg_id)
-        parts: list[str] = []
-        if proactive_hint:
-            parts.append(f"[主动搭话触发：{proactive_hint}；请自然简短接话，不要提及判断流程]")
-        if prior_entries:
-            parts.append(self.group_window.format_context_block(prior_entries))
-        if parts:
-            parts.append(f"[当前消息]\n{clean_text}" if clean_text else "[当前消息]")
-            final_text = "\n\n".join(parts)
-        else:
+
+        # Slash commands (e.g. "@小诗 /model ...") must reach Hermes gateway
+        # verbatim starting with "/" so command routing triggers, and should
+        # NOT consume unread sliding-window chat messages.
+        is_slash_cmd = (proactive_hint is None) and clean_text.startswith("/")
+        if is_slash_cmd:
             final_text = clean_text
+        else:
+            prior_entries = self.group_window.consume_for_main(group_openid, exclude_msg_id=msg_id)
+            parts: list[str] = []
+            if proactive_hint:
+                parts.append(f"[主动搭话触发：{proactive_hint}；请自然简短接话，不要提及判断流程]")
+            if prior_entries:
+                parts.append(self.group_window.format_context_block(prior_entries))
+            if parts:
+                parts.append(f"[当前消息]\n{clean_text}" if clean_text else "[当前消息]")
+                final_text = "\n\n".join(parts)
+            else:
+                final_text = clean_text
 
         self.proactive_judge.mark_busy(group_openid)
         try:
@@ -2020,7 +2028,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     @staticmethod
     def _strip_at_mention(content: str) -> str:
-        return re.sub(r"^@\S+\s*", "", content.strip())
+        text = content.strip()
+        text = re.sub(r"^(?:<@!?\d+>|@\S+)[\s\u2005\u00a0]*", "", text)
+        return text.strip()
 
     def _entry_matches(self, entries: list[str], target: str) -> bool:
         normalized_target = str(target).strip().lower()
