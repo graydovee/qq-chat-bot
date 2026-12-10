@@ -2029,7 +2029,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     @staticmethod
     def _strip_at_mention(content: str) -> str:
         text = content.strip()
-        text = re.sub(r"^(?:<@!?\d+>|@\S+)[\s\u2005\u00a0]*", "", text)
+        text = re.sub(r"^(?:<@!?[^>\s]+>|@\S+)[\s\u2005\u00a0]*", "", text)
         return text.strip()
 
     def _entry_matches(self, entries: list[str], target: str) -> bool:
