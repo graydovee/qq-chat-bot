@@ -15,7 +15,6 @@ from pathlib import Path
 from unittest import mock
 
 import httpx
-import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 
