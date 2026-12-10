@@ -112,11 +112,21 @@ def handle_qq_list_groups(args: dict[str, Any], **kwargs) -> str:
             "undelivered": st["undelivered"],
             "last_delivered_seq": st["last_delivered_seq"],
         })
+    g_enabled = (
+        adapter.proactive_judge._global_enabled_override
+        if adapter.proactive_judge._global_enabled_override is not None
+        else adapter.proactive_judge.config.enabled
+    )
+    g_heat = (
+        adapter.proactive_judge._global_heat_override
+        if adapter.proactive_judge._global_heat_override is not None
+        else adapter.proactive_judge.config.heat
+    )
     return json.dumps(
         {
             "ok": True,
-            "global_proactive_enabled": adapter.proactive_judge.config.enabled,
-            "global_heat": adapter.proactive_judge.config.heat,
+            "global_proactive_enabled": g_enabled,
+            "global_heat": g_heat,
             "groups": rows,
         },
         ensure_ascii=False,
@@ -125,7 +135,30 @@ def handle_qq_list_groups(args: dict[str, Any], **kwargs) -> str:
 
 # ── Slash command handlers ──
 
-async def cmd_qq_proactive(raw_args: str) -> str:
+def _resolve_target_scope(extra_tokens: list[str], source: Any, cmd_example: str) -> tuple[Optional[str], bool, Optional[str]]:
+    """Resolve command target: --global -> global; <group_id> -> specific group;
+    otherwise current QQ group from *source*."""
+    is_global = False
+    positional: list[str] = []
+    for tok in extra_tokens:
+        if tok in ("--global", "-g"):
+            is_global = True
+        else:
+            positional.append(tok)
+    if is_global:
+        return None, True, None
+    if positional:
+        return positional[0].strip(), False, None
+    if source is not None:
+        chat_type = str(getattr(source, "chat_type", "") or "").lower()
+        chat_id = str(getattr(source, "chat_id", "") or "").strip()
+        platform = str(getattr(getattr(source, "platform", None), "value", getattr(source, "platform", "")) or "").lower()
+        if chat_type == "group" and chat_id and platform == "qqbot":
+            return chat_id, False, None
+    return None, False, f"当前不在 QQ 群聊中，请指定群 ID 或加 --global（例如：{cmd_example} <group_id> 或 {cmd_example} --global）"
+
+
+async def cmd_qq_proactive(raw_args: str, *, source: Any = None) -> str:
     adapter = get_active_adapter()
     if adapter is None:
         return "QQ Bot 当前未运行。"
@@ -141,49 +174,58 @@ async def cmd_qq_proactive(raw_args: str) -> str:
         return "\n".join(lines)
 
     action = parts[0].lower()
-    target_group = parts[1].strip() if len(parts) > 1 else None
     if action in ("on", "true", "1", "enable"):
-        adapter.proactive_judge.set_enabled(True, group_id=target_group)
-        scope = f"群 {target_group}" if target_group else "全局"
+        target_group, is_global, err = _resolve_target_scope(parts[1:], source, "/qq-proactive on")
+        if err:
+            return err
+        adapter.proactive_judge.set_enabled(True, group_id=None if is_global else target_group)
+        scope = "全局" if is_global else f"群 {target_group}"
         return f"已开启 {scope} 的 QQ 主动消息开关。"
     if action in ("off", "false", "0", "disable"):
-        adapter.proactive_judge.set_enabled(False, group_id=target_group)
-        scope = f"群 {target_group}" if target_group else "全局"
+        target_group, is_global, err = _resolve_target_scope(parts[1:], source, "/qq-proactive off")
+        if err:
+            return err
+        adapter.proactive_judge.set_enabled(False, group_id=None if is_global else target_group)
+        scope = "全局" if is_global else f"群 {target_group}"
         return f"已关闭 {scope} 的 QQ 主动消息开关。"
-    return "用法：/qq-proactive [on|off|status] [group_id]"
+    return "用法：/qq-proactive [on|off|status] [group_id|--global]"
 
 
-async def cmd_qq_heat(raw_args: str) -> str:
+async def cmd_qq_heat(raw_args: str, *, source: Any = None) -> str:
     adapter = get_active_adapter()
     if adapter is None:
         return "QQ Bot 当前未运行。"
     parts = (raw_args or "").strip().split()
     if not parts:
-        return "用法：/qq-heat <0-100> [group_id]（0=不主动，30=克制，50=适中，80=活跃）"
+        return "用法：/qq-heat <0-100> [group_id|--global]（0=不主动，30=克制，50=适中，80=活跃）"
     try:
         val = int(parts[0])
     except ValueError:
         return "热值必须是 0 到 100 的整数。"
-    target_group = parts[1].strip() if len(parts) > 1 else None
-    clamped = adapter.proactive_judge.set_heat(val, group_id=target_group)
-    scope = f"群 {target_group}" if target_group else "全局"
+    target_group, is_global, err = _resolve_target_scope(parts[1:], source, f"/qq-heat {val}")
+    if err:
+        return err
+    clamped = adapter.proactive_judge.set_heat(val, group_id=None if is_global else target_group)
+    scope = "全局" if is_global else f"群 {target_group}"
     return f"已将 {scope} 的 QQ 主动热值设为 {clamped}/100。"
 
 
-async def cmd_qq_window(raw_args: str) -> str:
+async def cmd_qq_window(raw_args: str, *, source: Any = None) -> str:
     adapter = get_active_adapter()
     if adapter is None:
         return "QQ Bot 当前未运行。"
     parts = (raw_args or "").strip().split()
     action = parts[0].lower() if parts else "status"
-    target_group = parts[1].strip() if len(parts) > 1 else None
     if action == "clear":
-        if target_group:
-            adapter.group_window.clear(target_group)
-            return f"已清空群 {target_group} 的滑动窗口缓存。"
-        for g in adapter.group_window.list_groups():
-            adapter.group_window.clear(g["group_id"])
-        return "已清空所有 QQ 群的滑动窗口缓存。"
+        target_group, is_global, err = _resolve_target_scope(parts[1:], source, "/qq-window clear")
+        if err:
+            return err
+        if is_global:
+            for g in adapter.group_window.list_groups():
+                adapter.group_window.clear(g["group_id"])
+            return "已清空所有 QQ 群的滑动窗口缓存。"
+        adapter.group_window.clear(target_group)
+        return f"已清空群 {target_group} 的滑动窗口缓存。"
     rows = json.loads(handle_qq_list_groups({}))
     lines = [
         f"QQ 群滑动窗口（上限 {adapter.group_window.max_messages} 条 / {adapter.group_window.ttl_seconds} 秒）："
@@ -201,17 +243,17 @@ def register_tools_and_commands(ctx) -> None:
         ctx.register_command(
             name="qq-proactive",
             handler=cmd_qq_proactive,
-            description="开关或查看 QQ 群主动消息（/qq-proactive on|off|status [group_id]）",
+            description="开关或查看 QQ 群主动消息（/qq-proactive on|off|status [group_id|--global]）",
         )
         ctx.register_command(
             name="qq-heat",
             handler=cmd_qq_heat,
-            description="调整 QQ 群主动搭话热值 0-100（/qq-heat <0-100> [group_id]）",
+            description="调整 QQ 群主动搭话热值 0-100（/qq-heat <0-100> [group_id|--global]）",
         )
         ctx.register_command(
             name="qq-window",
             handler=cmd_qq_window,
-            description="查看或清空 QQ 群滑动窗口（/qq-window [status|clear] [group_id]）",
+            description="查看或清空 QQ 群滑动窗口（/qq-window [status|clear] [group_id|--global]）",
         )
 
     if hasattr(ctx, "register_tool"):
