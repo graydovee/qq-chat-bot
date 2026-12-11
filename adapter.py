@@ -961,7 +961,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._mark_quote_msg_id(msg_id)
             self.proactive_judge.cancel_debounce(group_openid)
             await self._dispatch_group_to_main(
-                d, msg_id, clean_text, member, timestamp, proactive_hint=None
+                d, msg_id, clean_text, member, timestamp, is_proactive=False
             )
             return
 
@@ -994,7 +994,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._mark_quote_msg_id(msg_id)
         self.proactive_judge.cancel_debounce(group_openid)
         await self._dispatch_group_to_main(
-            d, msg_id, clean_text, member, timestamp, proactive_hint=None
+            d, msg_id, clean_text, member, timestamp, is_proactive=False
         )
 
     async def _run_proactive_judge(self, group_openid: str) -> None:
@@ -1012,14 +1012,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         latest = self._latest_group_event.get(group_openid)
         if not latest:
             return
-        hint = decision.reply_hint or decision.reason
         await self._dispatch_group_to_main(
             latest["d"],
             latest["msg_id"],
             latest["content"],
             latest["member"],
             latest["timestamp"],
-            proactive_hint=hint,
+            is_proactive=True,
         )
 
     def _mark_quote_msg_id(self, msg_id: str) -> None:
@@ -1044,28 +1043,24 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         member: str,
         timestamp: str,
         *,
-        proactive_hint: Optional[str],
+        is_proactive: bool = False,
     ) -> None:
         group_openid = str(d.get("group_openid", ""))
-        if proactive_hint:
+        if is_proactive:
             self._mark_proactive_msg_id(msg_id)
 
         # Slash commands (e.g. "@小诗 /model ...") must reach Hermes gateway
         # verbatim starting with "/" so command routing triggers, and should
         # NOT consume unread sliding-window chat messages.
-        is_slash_cmd = (proactive_hint is None) and clean_text.startswith("/")
+        is_slash_cmd = (not is_proactive) and clean_text.startswith("/")
         if is_slash_cmd:
             final_text = clean_text
         else:
             prior_entries = self.group_window.consume_for_main(group_openid, exclude_msg_id=msg_id)
-            parts: list[str] = []
-            if proactive_hint:
-                parts.append(f"[主动搭话触发：{proactive_hint}；请自然简短接话，不要提及判断流程]")
             if prior_entries:
-                parts.append(self.group_window.format_context_block(prior_entries))
-            if parts:
-                parts.append(f"[当前消息]\n{clean_text}" if clean_text else "[当前消息]")
-                final_text = "\n\n".join(parts)
+                context_block = self.group_window.format_context_block(prior_entries)
+                current_block = f"[当前消息]\n{clean_text}" if clean_text else "[当前消息]"
+                final_text = f"{context_block}\n\n{current_block}"
             else:
                 final_text = clean_text
 
