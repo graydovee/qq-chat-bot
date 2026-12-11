@@ -232,6 +232,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             passive_max_replies=proactive_cfg.passive_reply_limit,
         )
         self._latest_group_event: dict[str, dict[str, Any]] = {}
+        self._blocked_group_log_ts: dict[str, float] = {}
         self._quote_msg_ids: dict[str, None] = {}       # @-mentioned task msg_ids that should quote source
         self._proactive_msg_ids: dict[str, None] = {}   # proactive group msg_ids that must send without msg_id/quote
         self.humanize_cfg = HumanizeConfig.from_dict(extra.get("humanize"))
@@ -955,6 +956,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         group_openid = str(d.get("group_openid", ""))
         member = str(author.get("member_openid", ""))
         if not group_openid or not self._is_group_allowed(group_openid, member):
+            if group_openid:
+                now_ts = time.time()
+                if now_ts - self._blocked_group_log_ts.get(group_openid, 0.0) >= 60.0:
+                    self._blocked_group_log_ts[group_openid] = now_ts
+                    logger.info(
+                        "[%s] Group not in allowlist: group_openid=%s member=%s",
+                        self._log_tag, group_openid, member,
+                    )
             return
         if author.get("bot"):
             return
@@ -1011,6 +1020,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         group_openid = str(d.get("group_openid", ""))
         member = str(author.get("member_openid", ""))
         if not group_openid or not self._is_group_allowed(group_openid, member):
+            if group_openid:
+                now_ts = time.time()
+                if now_ts - self._blocked_group_log_ts.get(group_openid, 0.0) >= 60.0:
+                    self._blocked_group_log_ts[group_openid] = now_ts
+                    logger.info(
+                        "[%s] Group not in allowlist: group_openid=%s member=%s",
+                        self._log_tag, group_openid, member,
+                    )
             return
         self.reply_limiter.note_inbound(msg_id)
         self._chat_type_map[group_openid] = "group"
