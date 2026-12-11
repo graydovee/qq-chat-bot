@@ -41,6 +41,7 @@ def _load_pkg_module(mod_name: str):
 gw_mod = _load_pkg_module("group_window")
 rl_mod = _load_pkg_module("reply_limiter")
 pj_mod = _load_pkg_module("proactive_judge")
+perm_mod = _load_pkg_module("permissions")
 
 GroupWindowStore = gw_mod.GroupWindowStore
 ReplyLimiter = rl_mod.ReplyLimiter
@@ -48,6 +49,8 @@ ProactiveConfig = pj_mod.ProactiveConfig
 ProactiveJudge = pj_mod.ProactiveJudge
 heat_to_threshold = pj_mod.heat_to_threshold
 _parse_judge_json = pj_mod._parse_judge_json
+PermissionManager = perm_mod.PermissionManager
+extract_member_key = perm_mod.extract_member_key
 
 
 # ── GroupWindowStore tests ──
@@ -77,8 +80,8 @@ class TestGroupWindowStore:
 
         # Judge view sees delivered (M1..M3 + bot) AND undelivered (M4, M5)
         delivered, undelivered = store.get_judge_view("g1", now=t0 + 8)
-        assert [e.content for e in delivered] == ["M1", "M2", "M3"]
-        assert [e.content for e in undelivered] == ["小诗回复1", "M4", "M5"]
+        assert [e.content for e in delivered] == ["M1", "M2", "M3", "小诗回复1"]
+        assert [e.content for e in undelivered] == ["M4", "M5"]
 
         # Second consumption (triggered by id5): ONLY M4 (M1..M3 NOT repeated, bot reply NOT included)
         batch2 = store.consume_for_main("g1", exclude_msg_id="id5", now=t0 + 9)
@@ -156,9 +159,11 @@ class TestProactiveJudge:
         assert heat_to_threshold(100) == 5
 
     def test_parse_judge_json(self):
-        assert _parse_judge_json('{"score": 82, "reason": "在问小诗", "reply_hint": "简短回答"}') == (82, "在问小诗", "简短回答")
-        s, r, _ = _parse_judge_json('```json\n{"score": 45, "reason": "闲聊"}\n```')
-        assert s == 45 and r == "闲聊"
+        assert _parse_judge_json(
+            '{"score": 82, "reason": "在问小诗", "reply_hint": "简短回答", "relevant_seqs": [2, 4]}'
+        ) == (82, "在问小诗", "简短回答", [2, 4])
+        s, r, _, seqs = _parse_judge_json('```json\n{"score": 45, "reason": "闲聊", "relevant_seqs": []}\n```')
+        assert s == 45 and r == "闲聊" and seqs == []
         assert _parse_judge_json("garbage")[0] == 0
 
     def test_disabled_or_heat_zero_makes_zero_llm_calls(self):
@@ -229,6 +234,155 @@ class TestProactiveJudge:
 
         # Runtime overrides persist across restart
         judge.set_heat(75, group_id="g1")
+        judge.set_smart_context_filter(False, group_id="g1")
         judge2 = ProactiveJudge(cfg, runtime_state_path=rt_path)
         assert judge2.effective_heat("g1") == 75
+        assert judge2.effective_smart_context_filter("g1") is False
+        assert judge2.effective_smart_context_filter("other_group") is True
         asyncio.run(client.aclose())
+
+    def test_selective_consume_keeps_unselected_unread_and_dedups(self, tmp_path):
+        store = GroupWindowStore(max_messages=20, ttl_seconds=1800, persist_path=tmp_path / "win.json")
+        store.record_message("g1", "USER_AAA111", "今晚去吃火锅吗", msg_id="m1", ts=1000.0, sender_name="群友A")
+        store.record_message("g1", "USER_BBB222", "1.0 蓝贴霜焰加强了", msg_id="m2", ts=1010.0, sender_name="Owner")
+        store.record_message("g1", "USER_AAA111", "七点半门口见", msg_id="m3", ts=1020.0, sender_name="群友A")
+        store.record_message("g1", "USER_BBB222", "小诗帮我分析下霜焰", msg_id="m4", ts=1030.0, sender_name="Owner")
+
+        # Judge selects only seq=2 (PoE2) for m4; m1 & m3 (dinner) stay unread!
+        picked = store.consume_for_main("g1", exclude_msg_id="m4", selected_seqs=[2], now=1035.0)
+        assert [e.seq for e in picked] == [2]
+        assert "Owner" in picked[0].format_line()
+        assert picked[0].format_line(include_seq=True).startswith("[#2 ")
+
+        # Verify m1 & m3 remain unread while m2 & m4 are delivered
+        delivered, undelivered = store.get_judge_view("g1", now=1040.0)
+        assert [e.seq for e in delivered] == [2, 4]
+        assert [e.seq for e in undelivered] == [1, 3]
+
+        # Later turn asks about dinner: m1 & m3 can be picked, while already-delivered m2 is NEVER duplicated!
+        store.record_message("g1", "USER_AAA111", "小诗推荐个火锅店", msg_id="m5", ts=1050.0, sender_name="群友A")
+        picked2 = store.consume_for_main("g1", exclude_msg_id="m5", selected_seqs=[1, 2, 3], now=1055.0)
+        assert [e.seq for e in picked2] == [1, 3]
+
+        # Persistence reloads delivered_seqs accurately
+        store2 = GroupWindowStore(max_messages=20, ttl_seconds=1800, persist_path=tmp_path / "win.json")
+        _, undeliv_after = store2.get_judge_view("g1", now=1060.0)
+        assert undeliv_after == []
+
+    def test_filter_relevant_context_and_fallback(self):
+        def ok_handler(request):
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"relevant_seqs": [2]}'}}]})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+        cfg = ProactiveConfig.from_dict({
+            "enabled": True,
+            "smart_context_filter": True,
+            "judge_model": {"api_key": "test-key", "model": "deepseek-v4.1-flash"},
+        })
+        judge = ProactiveJudge(cfg, http_client=client)
+        store = GroupWindowStore()
+        store.record_message("g1", "u1", "今晚吃啥", msg_id="m1", ts=1000.0)
+        store.record_message("g1", "u2", "霜焰数值太强了", msg_id="m2", ts=1010.0)
+        prior = store.peek_undelivered_prior("g1", now=1020.0)
+        selected = asyncio.run(judge.filter_relevant_context("g1", [], prior, "Owner", "分析下霜焰", now=1020.0))
+        assert selected == [2]
+        asyncio.run(client.aclose())
+
+        # Failure falls back to recent entries within 180s (capped at 3)
+        def err_handler(request):
+            return httpx.Response(500, text="boom")
+
+        client2 = httpx.AsyncClient(transport=httpx.MockTransport(err_handler))
+        judge2 = ProactiveJudge(cfg, http_client=client2)
+        store2 = GroupWindowStore()
+        store2.record_message("g1", "u1", "很久以前", msg_id="m1", ts=500.0)
+        store2.record_message("g1", "u2", "刚刚1", msg_id="m2", ts=1000.0)
+        store2.record_message("g1", "u3", "刚刚2", msg_id="m3", ts=1010.0)
+        prior2 = store2.peek_undelivered_prior("g1", now=1020.0)
+        fallback = asyncio.run(judge2.filter_relevant_context("g1", [], prior2, "Owner", "问个事", now=1020.0))
+        assert fallback == [2, 3]
+        asyncio.run(client2.aclose())
+
+
+class TestPermissionManager:
+    def test_extract_member_key_accepts_mention_and_openid_only(self):
+        assert extract_member_key("<@USER_000000000000000000000000000002>") == "USER_000000000000000000000000000002"
+        assert extract_member_key("<@!USER_000000000000000000000000000001>") == "USER_000000000000000000000000000001"
+        assert extract_member_key("000001") == "000001"
+        assert extract_member_key("张三") is None
+        assert extract_member_key("ab") is None
+
+    def test_sandbox_modes_and_admin_grant_revoke(self, tmp_path):
+        sb_dir = tmp_path / "sandbox"
+        sb_dir.mkdir()
+        skills_dir = tmp_path / "skills"
+        skills_dir.mkdir()
+        (skills_dir / "poe2").mkdir()
+        state_path = tmp_path / "perms.json"
+
+        pm = PermissionManager(
+            super_admins=["USER_000000000000000000000000000001"],
+            default_mode="sandbox",
+            sandbox_container="qq-sandbox",
+            sandbox_workdir=sb_dir,
+            skills_dir=skills_dir,
+            docker_cmd=["docker"],
+            state_path=state_path,
+        )
+
+        # Super admin in default "sandbox" mode runs natively on host
+        pm.bind_group_turn("G1", "USER_000000000000000000000000000001", session_id="s1")
+        assert pm.evaluate_tool_call("terminal", {"command": "whoami"}, session_id="s1") is None
+        assert pm.evaluate_tool_call("write_file", {"path": "/etc/hosts"}, session_id="s1") is None
+
+        # Ordinary member in "sandbox" mode: terminal rewritten into docker exec with shlex quoting
+        pm.bind_group_turn("G1", "AAAABBBBCCCC11112222333344445555", session_id="s1")
+        mod = pm.evaluate_tool_call("terminal", {"command": "echo hi; cat /etc/passwd"}, session_id="s1")
+        assert mod is not None and mod["action"] == "modify"
+        assert "docker exec -i -w /workspace qq-sandbox bash -lc 'echo hi; cat /etc/passwd'" == mod["args"]["command"]
+        assert mod["args"]["workdir"] == str(sb_dir)
+
+        # File tools jailed to sandbox_workdir (and read-only skills_dir)
+        assert pm.evaluate_tool_call("read_file", {"path": str(sb_dir / "a.txt")}, session_id="s1") is None
+        assert pm.evaluate_tool_call("read_file", {"path": str(skills_dir / "poe2" / "SKILL.md")}, session_id="s1") is None
+        blk_env = pm.evaluate_tool_call("read_file", {"path": "/home/ubuntu/.hermes/.env"}, session_id="s1")
+        assert blk_env is not None and blk_env["action"] == "block"
+        blk_trav = pm.evaluate_tool_call("write_file", {"path": str(sb_dir / ".." / "escape.txt")}, session_id="s1")
+        assert blk_trav is not None and blk_trav["action"] == "block"
+        assert pm.evaluate_tool_call("write_file", {"path": str(sb_dir / "ok.txt")}, session_id="s1") is None
+        assert pm.evaluate_tool_call("execute_code", {"code": "print(1)"}, session_id="s1")["action"] == "block"
+
+        # Non-controlled tools are always allowed
+        assert pm.evaluate_tool_call("web_search", {"query": "poe2"}, session_id="s1") is None
+
+        # Subagent inherits parent QQ group & speaker restriction
+        pm.inherit_subagent("s1", "child_s1")
+        child_mod = pm.evaluate_tool_call("terminal", {"command": "id"}, session_id="child_s1")
+        assert child_mod is not None and child_mod["action"] == "modify"
+
+        # Grant admin via @mention -> now runs on host, persists across reload
+        pm.grant_admin("<@AAAABBBBCCCC11112222333344445555>", group_id="G1")
+        assert pm.evaluate_tool_call("terminal", {"command": "id"}, session_id="s1") is None
+
+        pm2 = PermissionManager(
+            super_admins=["USER_000000000000000000000000000001"],
+            sandbox_workdir=sb_dir,
+            skills_dir=skills_dir,
+            docker_cmd=["docker"],
+            state_path=state_path,
+        )
+        assert pm2.is_admin("AAAABBBBCCCC11112222333344445555", group_id="G1") is True
+
+        # Mode "none" blocks everyone including super_admin; "strict-sandbox" sandboxes super_admin too
+        pm.set_mode("none", group_id="G1")
+        pm.bind_group_turn("G1", "USER_000000000000000000000000000001", session_id="s1")
+        assert pm.evaluate_tool_call("terminal", {"command": "id"}, session_id="s1")["action"] == "block"
+
+        pm.set_mode("strict-sandbox", group_id="G1")
+        strict_mod = pm.evaluate_tool_call("terminal", {"command": "id"}, session_id="s1")
+        assert strict_mod is not None and strict_mod["action"] == "modify"
+
+        # Revoke by 6-char suffix
+        _, removed = pm.revoke_admin("445555", group_id="G1")
+        assert removed is True
+        assert pm.is_admin("AAAABBBBCCCC11112222333344445555", group_id="G1") is False

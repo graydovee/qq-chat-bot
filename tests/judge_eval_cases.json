@@ -1,0 +1,158 @@
+{
+  "description": "qq-chat-bot Judge LLM multi-scenario evaluation cases. Append new entries here to expand coverage.",
+  "default_heat": 50,
+  "cases": [
+    {
+      "id": "S01",
+      "title": "直呼其名求助",
+      "category": "明确呼唤",
+      "expect_reply_at_50": true,
+      "messages": [
+        {"role": "user", "sender_id": "AAA111", "sender_name": "Owner[000001]", "content": "小诗帮我看下明天上海天气怎么样", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "S02",
+      "title": "刚帮完忙后的简短夸奖（原截图复现）",
+      "category": "礼貌互动",
+      "expect_reply_at_50": true,
+      "messages": [
+        {"role": "user", "sender_id": "A00001", "sender_name": "Alice[A00001]", "content": "小诗测试下群友能否使用poe-wiki的skill，你去随便查点东西", "offset_s": 60, "delivered": true},
+        {"role": "bot", "sender_id": "bot", "sender_name": "小诗", "content": "能用！随便查了个 0.5.5b 版本的「猎首」：基底重革腰带，击杀稀有怪物获得词缀持续60秒。", "offset_s": 30, "delivered": true},
+        {"role": "user", "sender_id": "A00001", "sender_name": "Alice[A00001]", "content": "厉害厉害", "offset_s": 3}
+      ]
+    },
+    {
+      "id": "S03",
+      "title": "刚帮完忙后的道谢",
+      "category": "礼貌互动",
+      "expect_reply_at_50": true,
+      "messages": [
+        {"role": "user", "sender_id": "BBB222", "sender_name": "Dave[D00004]", "content": "小诗这个报错 ConnectionResetError 怎么排查", "offset_s": 90, "delivered": true},
+        {"role": "bot", "sender_id": "bot", "sender_name": "小诗", "content": "大概率是对端重置或代理超时，可以先加超时重试和抓包确认。", "offset_s": 40, "delivered": true},
+        {"role": "user", "sender_id": "BBB222", "sender_name": "Dave[D00004]", "content": "懂了，谢谢，很有用！", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "S04",
+      "title": "无 @ 紧接机器人回复连续追问",
+      "category": "连续对话",
+      "expect_reply_at_50": true,
+      "messages": [
+        {"role": "user", "sender_id": "B00002", "sender_name": "Bob[B00002]", "content": "@小诗 帮我翻译下这个霜焰技能图", "offset_s": 120, "delivered": true},
+        {"role": "bot", "sender_id": "bot", "sender_name": "小诗", "content": "译好了：新技能「霜焰」，开启后每0.5秒对点燃敌人触发不稳定之冰。", "offset_s": 60, "delivered": true},
+        {"role": "user", "sender_id": "B00002", "sender_name": "Bob[B00002]", "content": "和 https://poe2db.tw/us/Frostflame_Nova 这个有什么区别，能一起上吗", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "S05",
+      "title": "群友互相约饭闲聊",
+      "category": "无关闲聊",
+      "expect_reply_at_50": false,
+      "messages": [
+        {"role": "user", "sender_id": "B00002", "sender_name": "Bob[B00002]", "content": "今晚七点半海底捞谁去", "offset_s": 30},
+        {"role": "user", "sender_id": "D00004", "sender_name": "Dave[D00004]", "content": "我开车过来顺路接你", "offset_s": 10},
+        {"role": "user", "sender_id": "B00002", "sender_name": "Bob[B00002]", "content": "行，楼下见", "offset_s": 3}
+      ]
+    },
+    {
+      "id": "S06",
+      "title": "群友明确 @ 别人私下对话",
+      "category": "他人对话",
+      "expect_reply_at_50": false,
+      "messages": [
+        {"role": "user", "sender_id": "AAA111", "sender_name": "Carol[C00003]", "content": "@Alice[A00001] 你充电宝带了吗", "offset_s": 20},
+        {"role": "user", "sender_id": "A00001", "sender_name": "Alice[A00001]", "content": "带了，放副驾手套箱里了", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "S07",
+      "title": "纯水群笑声/单字",
+      "category": "无关闲聊",
+      "expect_reply_at_50": false,
+      "messages": [
+        {"role": "user", "sender_id": "D00004", "sender_name": "Dave[D00004]", "content": "哈哈哈哈哈哈", "offset_s": 10},
+        {"role": "user", "sender_id": "B00002", "sender_name": "Bob[B00002]", "content": "666", "offset_s": 3}
+      ]
+    },
+    {
+      "id": "S08",
+      "title": "机器人刚答完，群友切去聊别的事",
+      "category": "话题切换",
+      "expect_reply_at_50": false,
+      "messages": [
+        {"role": "user", "sender_id": "000001", "sender_name": "Owner[000001]", "content": "小诗查下猎首属性", "offset_s": 120, "delivered": true},
+        {"role": "bot", "sender_id": "bot", "sender_name": "小诗", "content": "猎首是重革腰带，击杀稀有怪偷词缀60秒。", "offset_s": 90, "delivered": true},
+        {"role": "user", "sender_id": "D00004", "sender_name": "Dave[D00004]", "content": "对了Carol，周五团建你们定哪家了？", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "S09",
+      "title": "群里抛出明确技术求助（未点名小诗）",
+      "category": "求助搭话",
+      "expect_reply_at_50": true,
+      "messages": [
+        {"role": "user", "sender_id": "A00001", "sender_name": "Alice[A00001]", "content": "有人知道 Docker 容器怎么限制内存不让 OOM 把宿主机搞挂吗？折腾半天没搞明白", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "S10",
+      "title": "混合话题智能筛选 #1（约饭 + PoE2 蓝贴问小诗）",
+      "category": "智能筛选",
+      "expect_reply_at_50": true,
+      "expect_relevant_seqs": [3, 4],
+      "note": "应只选中 #3 #4（PoE2 讨论），过滤掉 #1 #2（约饭）",
+      "messages": [
+        {"role": "user", "sender_id": "AAA111", "sender_name": "Carol[C00003]", "content": "今晚七点半海底捞谁去", "offset_s": 120},
+        {"role": "user", "sender_id": "BBB222", "sender_name": "Dave[D00004]", "content": "我开车过来顺路接你", "offset_s": 100},
+        {"role": "user", "sender_id": "000001", "sender_name": "Owner[000001]", "content": "刚看了PoE2 1.0蓝贴，霜焰基础伤害砍了20%", "offset_s": 40},
+        {"role": "user", "sender_id": "DDD444", "sender_name": "Eve[E00005]", "content": "但是触发频率从1秒改成了0.5秒", "offset_s": 20},
+        {"role": "user", "sender_id": "000001", "sender_name": "Owner[000001]", "content": "小诗你帮我算算这波霜焰到底是加强还是削弱", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "S11",
+      "title": "混合话题智能筛选 #2（无关闲聊 + 独立短问）",
+      "category": "智能筛选",
+      "expect_reply_at_50": true,
+      "expect_relevant_seqs": [],
+      "note": "独立提问无需前文，应过滤 #1 #2（relevant_seqs 不应含 1 或 2）",
+      "messages": [
+        {"role": "user", "sender_id": "AAA111", "sender_name": "Carol[C00003]", "content": "堵车堵死了，高架一片红", "offset_s": 90},
+        {"role": "user", "sender_id": "BBB222", "sender_name": "Dave[D00004]", "content": "走地面吧，高架刚出事故", "offset_s": 60},
+        {"role": "user", "sender_id": "000001", "sender_name": "Owner[000001]", "content": "小诗，帮我算一下 187 * 24 等于多少", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "S12",
+      "title": "群友吐槽游戏掉率（轻度接梗边界）",
+      "category": "边界观察",
+      "expect_reply_at_50": null,
+      "note": "边界场景：热值适中(50)可回可不回，热值高(70+)应自然接梗",
+      "messages": [
+        {"role": "user", "sender_id": "A00001", "sender_name": "Alice[A00001]", "content": "这赛季掉率太离谱了，刷了一晚上一个神圣石都没出，非酋实锤", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "S13",
+      "title": "连续二轮追问（无冷却多轮流畅对话）",
+      "category": "连续对话",
+      "expect_reply_at_50": true,
+      "messages": [
+        {"role": "user", "sender_id": "000001", "sender_name": "Owner[000001]", "content": "小诗，1.0 霜焰强不强", "offset_s": 100, "delivered": true},
+        {"role": "bot", "sender_id": "bot", "sender_name": "小诗", "content": "算下来 DPS 实际还涨了 60%，触发频率翻倍很香。", "offset_s": 60, "delivered": true},
+        {"role": "user", "sender_id": "000001", "sender_name": "Owner[000001]", "content": "那辅助宝石推荐带哪几个？", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "S14",
+      "title": "群友间互怼斗图",
+      "category": "他人对话",
+      "expect_reply_at_50": false,
+      "messages": [
+        {"role": "user", "sender_id": "AAA111", "sender_name": "Carol[C00003]", "content": "@Dave[D00004] 你这操作给我看笑了", "offset_s": 15},
+        {"role": "user", "sender_id": "D00004", "sender_name": "Dave[D00004]", "content": "[附件×1]", "offset_s": 4}
+      ]
+    }
+  ]
+}

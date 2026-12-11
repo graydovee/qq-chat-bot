@@ -12,10 +12,19 @@ Enhanced QQ Bot platform plugin for **Hermes Agent** built on Tencent's official
 3. **Adjustable Heat (`0–100`) & On/Off Switch**:
    - Global and per-group `enabled` switch and `heat` (`0` = off, `30` = restrained, `50` = balanced, `80` = lively, `100` = maximally active).
    - Default `cooldown_seconds: 0` so natural back-and-forth group conversations with the bot flow without artificial blocking; protected by short burst debounce (`2s`), in-flight lock, and per-minute safety cap.
-   - Runtime slash commands: `/qq-proactive [on|off|status] [group_id]`, `/qq-heat <0-100> [group_id]`, `/qq-window [status|clear] [group_id]`.
-4. **Anti-Duplication Sliding Window**:
-   - Configurable `max_messages` and `ttl_seconds` with monotonic `seq` + high-water mark `last_delivered_seq`.
-   - Messages already delivered to the main model are **never** repeated in subsequent turns.
+   - Runtime slash commands (default to current group when inside a QQ group; pass `<group_id>` or `--global` for specific/global scope):
+     - `/qq-proactive [on|off|status] [group_id|--global]`
+     - `/qq-heat <0-100> [group_id|--global]`
+     - `/qq-window [status|clear|filter on|off] [group_id|--global]`
+     - `/qq-alias [list | <@member|openid_or_last6> <nickname> | del <key>]`
+     - `/qq-perm [status|members|mode <sandbox|strict-sandbox|none|host>|grant|revoke]`
+4. **Anti-Duplication Sliding Window + Smart Context Filter + Speaker Attribution**:
+   - Configurable `max_messages` and `ttl_seconds` with monotonic `seq` + per-seq `delivered_seqs` set tracking.
+   - `smart_context_filter` (default `true`): the Judge LLM selects only unread messages directly relevant to the conversation being replied to (for both proactive and `@`-mention turns). Unselected messages stay unread so a later related turn can still pick them up, while already-delivered messages are **never** repeated.
+   - Auto-extracts `member_nickname`/`username` from QQ group events, formats every speaker as `<nick>[<openid[-6:]>]`, and resolves inline `<@OPENID>` mentions so Judge, main model, and memory backends accurately track who is talking to whom.
+5. **Group Docker Sandbox + RBAC (`/qq-perm`)**:
+   - `super_admins` configured statically in `config.yaml`; only super admins may change group permission modes or grant/revoke admins via `/qq-perm`.
+   - Default `sandbox` mode: super admins & granted admins run natively on host; ordinary group members have `terminal` transparently rewritten into an isolated `qq-sandbox` Docker container (internet enabled, `--cap-drop=ALL`, no host secrets/FS) and file tools jailed to `/tmp/qq-sandbox` (plus read-only skills), with `subagent_start` inheritance.
 
 ## Example `config.yaml`
 ```yaml
@@ -31,6 +40,10 @@ platforms:
       group_policy: allowlist
       group_allow_from: ["<group_openid>"]
       markdown_support: false
+      super_admins:
+        - "<owner_openid>"
+      member_aliases:
+        "<owner_openid>": "Owner"
       group_window:
         enabled: true
         max_messages: 20
@@ -39,6 +52,7 @@ platforms:
       proactive:
         enabled: false
         heat: 30
+        smart_context_filter: true
         bot_names: ["小诗"]
         debounce_seconds: 2.0
         cooldown_seconds: 0

@@ -62,6 +62,7 @@ from .utils import coerce_list as _coerce_list, build_user_agent, describe_conne
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
 from .group_window import GroupWindowStore
+from .permissions import PermissionManager
 from .proactive_judge import ProactiveConfig, ProactiveJudge
 from .reply_limiter import ReplyLimiter
 from .tools import set_active_adapter
@@ -232,6 +233,29 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._latest_group_event: dict[str, dict[str, Any]] = {}
         self._quote_msg_ids: dict[str, None] = {}       # @-mentioned group msg_ids that should quote source
         self._proactive_msg_ids: dict[str, None] = {}   # proactive group msg_ids that must send without msg_id/quote
+        self._member_aliases_path = get_hermes_home() / "qq_chat_bot_aliases.json"
+        self._config_member_aliases: dict[str, str] = {}
+        raw_aliases = extra.get("member_aliases")
+        if isinstance(raw_aliases, dict):
+            for k, v in raw_aliases.items():
+                ks, vs = str(k or "").strip().upper(), str(v or "").strip()
+                if ks and vs:
+                    self._config_member_aliases[ks] = vs
+        self._runtime_member_aliases: dict[str, str] = {}
+        self._auto_member_nicks: dict[str, str] = {}
+        self._load_member_aliases()
+
+        super_admins = _coerce_list(extra.get("super_admins") or extra.get("superAdmins"))
+        perm_raw = extra.get("permissions") if isinstance(extra.get("permissions"), dict) else {}
+        self.permissions = PermissionManager(
+            super_admins=super_admins,
+            default_mode=str(perm_raw.get("default_mode") or "sandbox"),
+            sandbox_container=str(perm_raw.get("sandbox_container") or "qq-sandbox"),
+            sandbox_workdir=Path(str(perm_raw.get("sandbox_workdir") or "/tmp/qq-sandbox")),
+            skills_dir=get_hermes_home() / "skills",
+            state_path=get_hermes_home() / "qq_chat_bot_permissions.json",
+            sessions_json_path=get_hermes_home() / "sessions" / "sessions.json",
+        )
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     # ── Properties ──
@@ -933,35 +957,41 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         self.reply_limiter.note_inbound(msg_id)
         self._chat_type_map[group_openid] = "group"
+        self._learn_nicks_from_event(d, author)
         mentions = d.get("mentions") or []
         mentioned = (
             (isinstance(mentions, list) and any(isinstance(m, dict) and m.get("is_you") is True for m in mentions))
             or (bool(self._app_id) and (f"<@!{self._app_id}>" in content or f"<@{self._app_id}>" in content))
         )
         clean_text = self._strip_at_mention(content)
+        is_slash_cmd = mentioned and clean_text.startswith("/")
+        display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text)
         att_summary = self._summarize_attachments(d.get("attachments"))
+        speaker_label = self.resolve_speaker_label(member)
 
-        self.group_window.record_message(
-            group_openid,
-            member,
-            clean_text,
-            msg_id=msg_id,
-            role="user",
-            attachments_summary=att_summary,
-        )
-        self._latest_group_event[group_openid] = {
-            "d": d,
-            "msg_id": msg_id,
-            "content": clean_text,
-            "member": member,
-            "timestamp": timestamp,
-        }
+        if not is_slash_cmd:
+            self.group_window.record_message(
+                group_openid,
+                member,
+                display_text,
+                msg_id=msg_id,
+                role="user",
+                attachments_summary=att_summary,
+                sender_name=speaker_label,
+            )
+            self._latest_group_event[group_openid] = {
+                "d": d,
+                "msg_id": msg_id,
+                "content": display_text,
+                "member": member,
+                "timestamp": timestamp,
+            }
 
         if mentioned:
             self._mark_quote_msg_id(msg_id)
             self.proactive_judge.cancel_debounce(group_openid)
             await self._dispatch_group_to_main(
-                d, msg_id, clean_text, member, timestamp, is_proactive=False
+                d, msg_id, display_text, member, timestamp, is_proactive=False
             )
             return
 
@@ -981,20 +1011,26 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return
         self.reply_limiter.note_inbound(msg_id)
         self._chat_type_map[group_openid] = "group"
+        self._learn_nicks_from_event(d, author)
         clean_text = self._strip_at_mention(content)
+        is_slash_cmd = clean_text.startswith("/")
+        display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text)
         att_summary = self._summarize_attachments(d.get("attachments"))
-        self.group_window.record_message(
-            group_openid,
-            member,
-            clean_text,
-            msg_id=msg_id,
-            role="user",
-            attachments_summary=att_summary,
-        )
+        speaker_label = self.resolve_speaker_label(member)
+        if not is_slash_cmd:
+            self.group_window.record_message(
+                group_openid,
+                member,
+                display_text,
+                msg_id=msg_id,
+                role="user",
+                attachments_summary=att_summary,
+                sender_name=speaker_label,
+            )
         self._mark_quote_msg_id(msg_id)
         self.proactive_judge.cancel_debounce(group_openid)
         await self._dispatch_group_to_main(
-            d, msg_id, clean_text, member, timestamp, is_proactive=False
+            d, msg_id, display_text, member, timestamp, is_proactive=False
         )
 
     async def _run_proactive_judge(self, group_openid: str) -> None:
@@ -1004,8 +1040,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.debug("[%s] Proactive judge skipped (%s) for group=%s", self._log_tag, decision.skipped_reason, group_openid)
             return
         logger.info(
-            "[%s] Proactive judge group=%s score=%d threshold=%d reply=%s reason=%s",
-            self._log_tag, group_openid, decision.score, decision.threshold, decision.should_reply, decision.reason,
+            "[%s] Proactive judge group=%s score=%d threshold=%d reply=%s relevant_seqs=%s reason=%s",
+            self._log_tag, group_openid, decision.score, decision.threshold,
+            decision.should_reply, decision.relevant_seqs, decision.reason,
         )
         if not decision.should_reply:
             return
@@ -1019,7 +1056,100 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             latest["member"],
             latest["timestamp"],
             is_proactive=True,
+            selected_seqs=decision.relevant_seqs,
         )
+
+    def _load_member_aliases(self) -> None:
+        if not self._member_aliases_path.exists():
+            return
+        try:
+            raw = json.loads(self._member_aliases_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                ks, vs = str(k or "").strip().upper(), str(v or "").strip()
+                if ks and vs:
+                    self._runtime_member_aliases[ks] = vs
+
+    def _save_member_aliases(self) -> None:
+        try:
+            self._member_aliases_path.parent.mkdir(parents=True, exist_ok=True)
+            self._member_aliases_path.write_text(
+                json.dumps(self._runtime_member_aliases, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            logger.warning("[%s] Failed to persist member aliases", self._log_tag, exc_info=True)
+
+    def set_member_alias(self, member_key: str, alias: str) -> None:
+        key = str(member_key or "").strip().upper()
+        val = str(alias or "").strip()
+        if not key or not val:
+            return
+        self._runtime_member_aliases[key] = val
+        self._save_member_aliases()
+
+    def delete_member_alias(self, member_key: str) -> bool:
+        key = str(member_key or "").strip().upper()
+        removed = self._runtime_member_aliases.pop(key, None) is not None
+        if removed:
+            self._save_member_aliases()
+        return removed
+
+    def list_member_aliases(self) -> dict[str, str]:
+        merged = dict(self._config_member_aliases)
+        merged.update(self._runtime_member_aliases)
+        return merged
+
+    def _learn_nicks_from_event(self, d: dict[str, Any], author: Any) -> None:
+        """Auto-cache member_nickname / username from QQ group author & mentions."""
+        if isinstance(author, dict):
+            uid = str(author.get("member_openid") or author.get("id") or "").strip().upper()
+            nick = str(
+                author.get("member_nickname")
+                or author.get("nick")
+                or author.get("username")
+                or ""
+            ).strip()
+            if uid and nick:
+                self._auto_member_nicks[uid] = nick
+        mentions = d.get("mentions")
+        if isinstance(mentions, list):
+            for m in mentions:
+                if not isinstance(m, dict) or m.get("is_you") is True:
+                    continue
+                uid = str(m.get("member_openid") or m.get("id") or "").strip().upper()
+                nick = str(
+                    m.get("member_nickname")
+                    or m.get("nick")
+                    or m.get("username")
+                    or ""
+                ).strip()
+                if uid and nick:
+                    self._auto_member_nicks[uid] = nick
+
+    def _format_mentions_in_text(self, text: str) -> str:
+        """Replace inline ``<@OPENID>`` mentions with ``@<nick>[<last6>]`` for readable context."""
+        if not text or "<@" not in text:
+            return text
+        def _repl(match: re.Match[str]) -> str:
+            oid = match.group(1)
+            if oid.lower() == "all":
+                return "@全体成员"
+            return f"@{self.resolve_speaker_label(oid)}"
+        return re.sub(r"<@!?([A-Za-z0-9_-]{3,64})>", _repl, text)
+
+    def resolve_speaker_label(self, member_openid: str) -> str:
+        """Format group member as ``<nick>[<openid[-6:]>]`` (always includes short OpenID)."""
+        raw = str(member_openid or "").strip()
+        if not raw:
+            return "群友"
+        upper = raw.upper()
+        suffix = upper[-6:]
+        aliases = self.list_member_aliases()
+        nick = aliases.get(upper) or aliases.get(suffix) or self._auto_member_nicks.get(upper) or "群友"
+        return f"{nick}[{suffix}]"
 
     def _mark_quote_msg_id(self, msg_id: str) -> None:
         if not msg_id:
@@ -1044,8 +1174,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         timestamp: str,
         *,
         is_proactive: bool = False,
+        selected_seqs: Optional[list[int]] = None,
     ) -> None:
         group_openid = str(d.get("group_openid", ""))
+        speaker_label = self.resolve_speaker_label(member)
         if is_proactive:
             self._mark_proactive_msg_id(msg_id)
 
@@ -1056,14 +1188,45 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if is_slash_cmd:
             final_text = clean_text
         else:
-            prior_entries = self.group_window.consume_for_main(group_openid, exclude_msg_id=msg_id)
+            smart_filter = self.proactive_judge.effective_smart_context_filter(group_openid)
+            if smart_filter:
+                undelivered_prior = self.group_window.peek_undelivered_prior(
+                    group_openid, exclude_msg_id=msg_id
+                )
+                if not is_proactive:
+                    if undelivered_prior:
+                        delivered_view, _ = self.group_window.get_judge_view(group_openid)
+                        selected_seqs = await self.proactive_judge.filter_relevant_context(
+                            group_openid, delivered_view, undelivered_prior, speaker_label, clean_text
+                        )
+                    else:
+                        selected_seqs = []
+                elif selected_seqs is None:
+                    selected_seqs = self.proactive_judge._fallback_recent_seqs(undelivered_prior)
+                prior_entries = self.group_window.consume_for_main(
+                    group_openid, exclude_msg_id=msg_id, selected_seqs=selected_seqs
+                )
+                if undelivered_prior:
+                    logger.info(
+                        "[%s] Smart context filter (%s) group=%s kept=%d/%d seqs=%s",
+                        self._log_tag,
+                        "proactive" if is_proactive else "@-mention",
+                        group_openid,
+                        len(prior_entries),
+                        len(undelivered_prior),
+                        [e.seq for e in prior_entries],
+                    )
+            else:
+                prior_entries = self.group_window.consume_for_main(group_openid, exclude_msg_id=msg_id)
+
+            current_line = f"{speaker_label}: {clean_text}" if clean_text else f"{speaker_label}:"
             if prior_entries:
                 context_block = self.group_window.format_context_block(prior_entries)
-                current_block = f"[当前消息]\n{clean_text}" if clean_text else "[当前消息]"
-                final_text = f"{context_block}\n\n{current_block}"
+                final_text = f"{context_block}\n\n[当前消息]\n{current_line}"
             else:
-                final_text = clean_text
+                final_text = f"[群聊消息] {current_line}"
 
+        self.permissions.bind_group_turn(group_openid, member)
         self.proactive_judge.mark_busy(group_openid)
         try:
             await self._ingest(

@@ -28,7 +28,7 @@ from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -42,20 +42,28 @@ class WindowEntry:
     content: str
     msg_id: str = ""
     attachments_summary: str = ""
+    sender_name: str = ""
 
-    def format_line(self) -> str:
+    def format_line(self, *, include_seq: bool = False) -> str:
         ts_str = datetime.fromtimestamp(self.ts).strftime("%H:%M:%S")
-        who = "小诗" if self.role == "bot" else f"群友({self.sender_id[-6:]})"
+        if self.role == "bot":
+            who = "小诗"
+        elif self.sender_name:
+            who = self.sender_name
+        else:
+            who = f"群友({self.sender_id[-6:]})"
         body = self.content.strip()
         if self.attachments_summary:
             body = f"{body} {self.attachments_summary}".strip()
-        return f"[{ts_str}] {who}: {body}"
+        prefix = f"[#{self.seq} {ts_str}]" if include_seq else f"[{ts_str}]"
+        return f"{prefix} {who}: {body}"
 
 
 @dataclass
 class _GroupState:
     next_seq: int = 1
     last_delivered_seq: int = 0
+    delivered_seqs: set[int] = field(default_factory=set)
     last_active_ts: float = 0.0
     entries: deque[WindowEntry] = field(default_factory=deque)
 
@@ -84,9 +92,11 @@ class GroupWindowStore:
         if self.ttl_seconds > 0:
             cutoff = now - self.ttl_seconds
             while state.entries and state.entries[0].ts < cutoff:
-                state.entries.popleft()
+                evicted = state.entries.popleft()
+                state.delivered_seqs.discard(evicted.seq)
         while len(state.entries) > self.max_messages:
-            state.entries.popleft()
+            evicted = state.entries.popleft()
+            state.delivered_seqs.discard(evicted.seq)
 
     def record_message(
         self,
@@ -98,6 +108,7 @@ class GroupWindowStore:
         role: str = "user",
         ts: Optional[float] = None,
         attachments_summary: str = "",
+        sender_name: str = "",
     ) -> Optional[WindowEntry]:
         """Append a message to the group's sliding window.
 
@@ -126,10 +137,13 @@ class GroupWindowStore:
                 content=clean_content,
                 msg_id=str(msg_id or ""),
                 attachments_summary=clean_att,
+                sender_name=str(sender_name or "").strip(),
             )
             state.next_seq += 1
             state.last_active_ts = max(state.last_active_ts, now)
             state.entries.append(entry)
+            if entry.role == "bot":
+                state.delivered_seqs.add(entry.seq)
             self._prune(state, now)
             self._save_locked()
             return entry
@@ -146,9 +160,33 @@ class GroupWindowStore:
             if not state:
                 return [], []
             self._prune(state, ts_now)
-            delivered = [e for e in state.entries if e.seq <= state.last_delivered_seq]
-            undelivered = [e for e in state.entries if e.seq > state.last_delivered_seq]
+            delivered = [e for e in state.entries if e.seq in state.delivered_seqs]
+            undelivered = [e for e in state.entries if e.seq not in state.delivered_seqs]
             return delivered, undelivered
+
+    def peek_undelivered_prior(
+        self,
+        group_id: str,
+        *,
+        exclude_msg_id: str = "",
+        now: Optional[float] = None,
+    ) -> list[WindowEntry]:
+        """Read-only view of undelivered user messages prior to *exclude_msg_id*."""
+        if not self.enabled or not group_id:
+            return []
+        ts_now = time.time() if now is None else float(now)
+        with self._lock:
+            state = self._groups.get(group_id)
+            if not state:
+                return []
+            self._prune(state, ts_now)
+            return [
+                e
+                for e in state.entries
+                if e.seq not in state.delivered_seqs
+                and e.role == "user"
+                and (not exclude_msg_id or e.msg_id != exclude_msg_id)
+            ]
 
     def peek_recent(
         self, group_id: str, *, limit: Optional[int] = None, now: Optional[float] = None
@@ -172,36 +210,54 @@ class GroupWindowStore:
         group_id: str,
         *,
         exclude_msg_id: str = "",
+        selected_seqs: Optional[Iterable[int]] = None,
         now: Optional[float] = None,
     ) -> list[WindowEntry]:
-        """Return ONLY undelivered user messages and advance ``last_delivered_seq``.
+        """Return undelivered user messages and mark ONLY delivered entries in ``delivered_seqs``.
 
-        Guaranteed anti-duplication: calling this twice without new messages
-        returns an empty list on the second call.
+        - When ``selected_seqs is None``: returns all undelivered user messages (excluding
+          ``exclude_msg_id``) and marks them (plus ``exclude_msg_id``) as delivered.
+        - When ``selected_seqs`` is provided (e.g. from the smart context filter): returns
+          ONLY undelivered user messages whose ``seq`` is in ``selected_seqs`` and marks ONLY
+          those selected entries (plus ``exclude_msg_id``) as delivered. Unselected messages
+          stay undelivered so a later related turn can still pick them up.
+        - Guaranteed anti-duplication: any ``seq`` already in ``delivered_seqs`` is never
+          returned again.
         """
         if not self.enabled or not group_id:
             return []
         ts_now = time.time() if now is None else float(now)
+        sel_set: Optional[set[int]] = None if selected_seqs is None else {int(s) for s in selected_seqs}
         with self._lock:
             state = self._groups.get(group_id)
             if not state:
                 return []
             self._prune(state, ts_now)
-            max_seq = state.entries[-1].seq if state.entries else state.next_seq - 1
-            undelivered = [
-                e
-                for e in state.entries
-                if e.seq > state.last_delivered_seq
-                and e.role == "user"
-                and (not exclude_msg_id or e.msg_id != exclude_msg_id)
-            ]
-            if max_seq > state.last_delivered_seq:
-                state.last_delivered_seq = max_seq
+            changed = False
+            chosen: list[WindowEntry] = []
+            for e in state.entries:
+                if exclude_msg_id and e.msg_id == exclude_msg_id:
+                    if e.seq not in state.delivered_seqs:
+                        state.delivered_seqs.add(e.seq)
+                        changed = True
+                    continue
+                if e.seq in state.delivered_seqs or e.role != "user":
+                    continue
+                if sel_set is None or e.seq in sel_set:
+                    chosen.append(e)
+                    state.delivered_seqs.add(e.seq)
+                    changed = True
+            if state.delivered_seqs:
+                new_hwm = max(state.last_delivered_seq, max(state.delivered_seqs))
+                if new_hwm != state.last_delivered_seq:
+                    state.last_delivered_seq = new_hwm
+                    changed = True
+            if changed:
                 self._save_locked()
-            return undelivered
+            return chosen
 
     def mark_delivered(self, group_id: str, *, up_to_seq: Optional[int] = None) -> None:
-        """Advance ``last_delivered_seq`` without returning entries."""
+        """Mark entries up to ``up_to_seq`` (or all current entries) as delivered."""
         if not group_id:
             return
         with self._lock:
@@ -209,8 +265,15 @@ class GroupWindowStore:
             if not state:
                 return
             target = (state.next_seq - 1) if up_to_seq is None else int(up_to_seq)
+            changed = False
+            for e in state.entries:
+                if e.seq <= target and e.seq not in state.delivered_seqs:
+                    state.delivered_seqs.add(e.seq)
+                    changed = True
             if target > state.last_delivered_seq:
                 state.last_delivered_seq = target
+                changed = True
+            if changed:
                 self._save_locked()
 
     @staticmethod
@@ -226,6 +289,7 @@ class GroupWindowStore:
             if not state:
                 return
             state.entries.clear()
+            state.delivered_seqs.clear()
             state.last_delivered_seq = state.next_seq - 1
             self._save_locked()
 
@@ -243,7 +307,7 @@ class GroupWindowStore:
                     "last_delivered_seq": 0,
                 }
             self._prune(state, ts_now)
-            undeliv = sum(1 for e in state.entries if e.seq > state.last_delivered_seq and e.role == "user")
+            undeliv = sum(1 for e in state.entries if e.seq not in state.delivered_seqs and e.role == "user")
             return {
                 "enabled": self.enabled,
                 "max_messages": self.max_messages,
@@ -297,12 +361,21 @@ class GroupWindowStore:
                         content=str(item.get("content", "")),
                         msg_id=str(item.get("msg_id", "")),
                         attachments_summary=str(item.get("attachments_summary", "")),
+                        sender_name=str(item.get("sender_name", "")),
                     ))
                 except (KeyError, TypeError, ValueError):
                     continue
+            last_hwm = max(0, int(gdata.get("last_delivered_seq", 0)))
+            raw_deliv = gdata.get("delivered_seqs")
+            if isinstance(raw_deliv, list):
+                delivered_seqs = {int(s) for s in raw_deliv}
+            else:
+                # Backward-compatible migration from legacy last_delivered_seq watermark
+                delivered_seqs = {e.seq for e in entries if e.seq <= last_hwm or e.role == "bot"}
             state = _GroupState(
                 next_seq=max(1, int(gdata.get("next_seq", 1))),
-                last_delivered_seq=max(0, int(gdata.get("last_delivered_seq", 0))),
+                last_delivered_seq=last_hwm,
+                delivered_seqs=delivered_seqs,
                 last_active_ts=float(gdata.get("last_active_ts", 0.0)),
                 entries=entries,
             )
@@ -317,6 +390,7 @@ class GroupWindowStore:
                 gid: {
                     "next_seq": state.next_seq,
                     "last_delivered_seq": state.last_delivered_seq,
+                    "delivered_seqs": sorted(state.delivered_seqs),
                     "last_active_ts": state.last_active_ts,
                     "entries": [asdict(e) for e in state.entries],
                 }
