@@ -42,6 +42,7 @@ gw_mod = _load_pkg_module("group_window")
 rl_mod = _load_pkg_module("reply_limiter")
 pj_mod = _load_pkg_module("proactive_judge")
 perm_mod = _load_pkg_module("permissions")
+hum_mod = _load_pkg_module("humanize")
 
 GroupWindowStore = gw_mod.GroupWindowStore
 ReplyLimiter = rl_mod.ReplyLimiter
@@ -51,6 +52,8 @@ heat_to_threshold = pj_mod.heat_to_threshold
 _parse_judge_json = pj_mod._parse_judge_json
 PermissionManager = perm_mod.PermissionManager
 extract_member_key = perm_mod.extract_member_key
+split_chat_reply = hum_mod.split_chat_reply
+compute_typing_delay = hum_mod.compute_typing_delay
 
 
 # ── GroupWindowStore tests ──
@@ -160,10 +163,10 @@ class TestProactiveJudge:
 
     def test_parse_judge_json(self):
         assert _parse_judge_json(
-            '{"score": 82, "reason": "在问小诗", "reply_hint": "简短回答", "relevant_seqs": [2, 4]}'
-        ) == (82, "在问小诗", "简短回答", [2, 4])
-        s, r, _, seqs = _parse_judge_json('```json\n{"score": 45, "reason": "闲聊", "relevant_seqs": []}\n```')
-        assert s == 45 and r == "闲聊" and seqs == []
+            '{"score": 82, "intent": "task", "reason": "在问小诗", "reply_hint": "简短回答", "relevant_seqs": [2, 4]}'
+        ) == (82, "在问小诗", "简短回答", [2, 4], "task")
+        s, r, _, seqs, intent = _parse_judge_json('```json\n{"score": 45, "intent": "chat", "reason": "闲聊", "relevant_seqs": []}\n```')
+        assert s == 45 and r == "闲聊" and seqs == [] and intent == "chat"
         assert _parse_judge_json("garbage")[0] == 0
 
     def test_disabled_or_heat_zero_makes_zero_llm_calls(self):
@@ -386,3 +389,39 @@ class TestPermissionManager:
         _, removed = pm.revoke_admin("445555", group_id="G1")
         assert removed is True
         assert pm.is_admin("AAAABBBBCCCC11112222333344445555", group_id="G1") is False
+
+
+class TestHumanize:
+    def test_split_chat_reply_natural_and_structured_protection(self):
+        # Short single sentence stays intact
+        assert split_chat_reply("嘿嘿，小事一桩啦~") == ["嘿嘿，小事一桩啦~"]
+
+        # Multi-line casual reply splits cleanly up to max_parts=3
+        parts = split_chat_reply("嘿嘿被你夸得都不好意思了\n不过这种小查询本来就是小菜一碟\n下次有啥想查的直接喊我就行")
+        assert len(parts) == 3
+
+        # Long single paragraph splits on Chinese punctuation and merges tiny fragments
+        para = "才没有在摸鱼呢！刚才一直在后台认真盯着群里的动静，只是看你们聊得正开心就没随便插嘴。"
+        parts2 = split_chat_reply(para, max_parts=3)
+        assert len(parts2) == 2
+
+        # Structured content (code block, numbered list, URL, >260 chars) MUST NOT split
+        assert split_chat_reply("```python\nprint(1)\n```\n好了") == ["```python\nprint(1)\n```\n好了"]
+        assert split_chat_reply("属性如下：\n1. 生命 +50\n2. 力量 +40") == ["属性如下：\n1. 生命 +50\n2. 力量 +40"]
+        assert split_chat_reply("详情看这里\nhttps://example.com/item") == ["详情看这里\nhttps://example.com/item"]
+        long_txt = "这是一段很长的详细分析内容。" * 25
+        assert split_chat_reply(long_txt) == [long_txt]
+
+    def test_typing_delay_bounds(self):
+        assert 0.6 <= compute_typing_delay("短句") <= 1.6
+        assert compute_typing_delay("很长很长的一句话" * 10, min_s=0.6, max_s=1.6) == 1.6
+
+    def test_classify_intent_and_filter(self):
+        def handler(request):
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"intent": "chat", "relevant_seqs": []}'}}]})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        cfg = ProactiveConfig.from_dict({"enabled": True, "judge_model": {"api_key": "k"}})
+        judge = ProactiveJudge(cfg, http_client=client)
+        assert asyncio.run(judge.classify_intent("Alice[A00001]", "晚上好呀")) == "chat"
+        asyncio.run(client.aclose())

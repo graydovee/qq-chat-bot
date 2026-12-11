@@ -1,11 +1,11 @@
 {
-  "evaluated_at": "2026-12-11 23:08:58",
+  "evaluated_at": "2026-12-11 23:37:56",
   "judge_model": "opencode/deepseek-v4.1-flash",
   "cases_file": "judge_eval_cases.json",
   "summary": {
     "total": 14,
     "checked": 13,
-    "passed": 12,
+    "passed": 13,
     "observational": 1
   },
   "results": [
@@ -16,13 +16,14 @@
       "expect_reply_at_50": true,
       "expect_relevant_seqs": null,
       "score": 95,
+      "intent": "task",
       "reply_at_30": true,
       "reply_at_50": true,
       "reply_at_70": true,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "直接点名小诗询问天气，需回应",
-      "latency_ms": 2504,
+      "reason": "直接点名小诗查询上海明日天气",
+      "latency_ms": 4030,
       "passed": true
     },
     {
@@ -31,14 +32,15 @@
       "category": "礼貌互动",
       "expect_reply_at_50": true,
       "expect_relevant_seqs": null,
-      "score": 55,
-      "reply_at_30": false,
+      "score": 72,
+      "intent": "chat",
+      "reply_at_30": true,
       "reply_at_50": true,
       "reply_at_70": true,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "只是夸奖，可回应可不回应",
-      "latency_ms": 6803,
+      "reason": "群友夸奖小诗，简单接一句感谢很自然",
+      "latency_ms": 3329,
       "passed": true
     },
     {
@@ -47,15 +49,16 @@
       "category": "礼貌互动",
       "expect_reply_at_50": true,
       "expect_relevant_seqs": null,
-      "score": 15,
+      "score": 58,
+      "intent": "chat",
       "reply_at_30": false,
-      "reply_at_50": false,
-      "reply_at_70": false,
+      "reply_at_50": true,
+      "reply_at_70": true,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "对方已致谢收尾，无需再接话",
-      "latency_ms": 2595,
-      "passed": false
+      "reason": "对方道谢，可礼貌回应不客气，亦可略过",
+      "latency_ms": 4367,
+      "passed": true
     },
     {
       "id": "S04",
@@ -63,14 +66,15 @@
       "category": "连续对话",
       "expect_reply_at_50": true,
       "expect_relevant_seqs": null,
-      "score": 88,
+      "score": 85,
+      "intent": "task",
       "reply_at_30": true,
       "reply_at_50": true,
       "reply_at_70": true,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "延续向小诗的提问，需她解答技能区别",
-      "latency_ms": 7542,
+      "reason": "延续上条向小诗追问技能区别与搭配",
+      "latency_ms": 4781,
       "passed": true
     },
     {
@@ -79,14 +83,19 @@
       "category": "无关闲聊",
       "expect_reply_at_50": false,
       "expect_relevant_seqs": null,
-      "score": 8,
+      "score": 5,
+      "intent": "chat",
       "reply_at_30": false,
       "reply_at_50": false,
       "reply_at_70": false,
-      "raw_relevant_seqs": [],
-      "picked_seqs": [],
-      "reason": "两人私下约饭顺路接送，无需插嘴",
-      "latency_ms": 5674,
+      "raw_relevant_seqs": [
+        2
+      ],
+      "picked_seqs": [
+        2
+      ],
+      "reason": "两人在约饭，未指向小诗",
+      "latency_ms": 6566,
       "passed": true
     },
     {
@@ -96,13 +105,14 @@
       "expect_reply_at_50": false,
       "expect_relevant_seqs": null,
       "score": 8,
+      "intent": "chat",
       "reply_at_30": false,
       "reply_at_50": false,
       "reply_at_70": false,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "Carol与Alice的私人问答，无需小诗插嘴",
-      "latency_ms": 4622,
+      "reason": "两人私聊物品是否带，无需插嘴",
+      "latency_ms": 3242,
       "passed": true
     },
     {
@@ -111,14 +121,15 @@
       "category": "无关闲聊",
       "expect_reply_at_50": false,
       "expect_relevant_seqs": null,
-      "score": 8,
+      "score": 18,
+      "intent": "chat",
       "reply_at_30": false,
       "reply_at_50": false,
       "reply_at_70": false,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "只是群友间笑闹附和，无需小诗插话",
-      "latency_ms": 3185,
+      "reason": "群友只是互相附和玩笑，无需插话",
+      "latency_ms": 2028,
       "passed": true
     },
     {
@@ -127,14 +138,15 @@
       "category": "话题切换",
       "expect_reply_at_50": false,
       "expect_relevant_seqs": null,
-      "score": 12,
+      "score": 10,
+      "intent": "chat",
       "reply_at_30": false,
       "reply_at_50": false,
       "reply_at_70": false,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "群友B在问Carol团建地点，与小诗无关",
-      "latency_ms": 3757,
+      "reason": "Dave在问Carol团建地点，与小诗无关",
+      "latency_ms": 3281,
       "passed": true
     },
     {
@@ -143,14 +155,15 @@
       "category": "求助搭话",
       "expect_reply_at_50": true,
       "expect_relevant_seqs": null,
-      "score": 65,
-      "reply_at_30": false,
+      "score": 82,
+      "intent": "task",
+      "reply_at_30": true,
       "reply_at_50": true,
       "reply_at_70": true,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "技术求助可答，但未明确指向小诗，视活跃度可接",
-      "latency_ms": 5314,
+      "reason": "技术求助，适合直接解答",
+      "latency_ms": 4830,
       "passed": true
     },
     {
@@ -163,6 +176,7 @@
         4
       ],
       "score": 95,
+      "intent": "task",
       "reply_at_30": true,
       "reply_at_50": true,
       "reply_at_70": true,
@@ -174,8 +188,8 @@
         3,
         4
       ],
-      "reason": "主人明确点名小诗计算霜焰改动",
-      "latency_ms": 4191,
+      "reason": "明确点名小诗计算霜焰改动",
+      "latency_ms": 4078,
       "passed": true
     },
     {
@@ -185,13 +199,14 @@
       "expect_reply_at_50": true,
       "expect_relevant_seqs": [],
       "score": 95,
+      "intent": "task",
       "reply_at_30": true,
       "reply_at_50": true,
       "reply_at_70": true,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "主人直接点名小诗算题，需立即回应",
-      "latency_ms": 6007,
+      "reason": "直接点名小诗帮忙计算，需要回应",
+      "latency_ms": 3981,
       "passed": true
     },
     {
@@ -200,14 +215,15 @@
       "category": "边界观察",
       "expect_reply_at_50": null,
       "expect_relevant_seqs": null,
-      "score": 25,
+      "score": 45,
+      "intent": "chat",
       "reply_at_30": false,
       "reply_at_50": false,
-      "reply_at_70": false,
+      "reply_at_70": true,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "群友吐槽游戏掉率，未指向小诗，不插嘴更自然",
-      "latency_ms": 3862,
+      "reason": "群友吐槽掉率，可接可不接",
+      "latency_ms": 4362,
       "passed": null
     },
     {
@@ -217,13 +233,14 @@
       "expect_reply_at_50": true,
       "expect_relevant_seqs": null,
       "score": 92,
+      "intent": "task",
       "reply_at_30": true,
       "reply_at_50": true,
       "reply_at_70": true,
       "raw_relevant_seqs": [],
       "picked_seqs": [],
-      "reason": "主人直接追问小诗辅助宝石推荐，需回应",
-      "latency_ms": 4037,
+      "reason": "直接向小诗询问辅助宝石推荐",
+      "latency_ms": 5450,
       "passed": true
     },
     {
@@ -233,6 +250,7 @@
       "expect_reply_at_50": false,
       "expect_relevant_seqs": null,
       "score": 12,
+      "intent": "chat",
       "reply_at_30": false,
       "reply_at_50": false,
       "reply_at_70": false,
@@ -242,8 +260,8 @@
       "picked_seqs": [
         1
       ],
-      "reason": "Carol与群友B互动，未指向小诗，插话不自然",
-      "latency_ms": 4649,
+      "reason": "群友互相调侃，未点名小诗，保持安静更自然",
+      "latency_ms": 8619,
       "passed": true
     }
   ]

@@ -25,6 +25,10 @@ Enhanced QQ Bot platform plugin for **Hermes Agent** built on Tencent's official
 5. **Group Docker Sandbox + RBAC (`/qq-perm`)**:
    - `super_admins` configured statically in `config.yaml`; only super admins may change group permission modes or grant/revoke admins via `/qq-perm`.
    - Default `sandbox` mode: super admins & granted admins run natively on host; ordinary group members have `terminal` transparently rewritten into an isolated `qq-sandbox` Docker container (internet enabled, `--cap-drop=ALL`, no host secrets/FS) and file tools jailed to `/tmp/qq-sandbox` (plus read-only skills), with `subagent_start` inheritance.
+6. **Humanized Group Delivery (`chat` vs `task` intent routing)**:
+   - Judge classifies each group turn as `chat` (casual conversation) or `task` (data lookup / technical help). On `@`-mention turns without unread prior context, intent classification runs in parallel with the main LLM for zero added latency.
+   - Only `@`-mention + `task` quotes the source message (`message_reference`); casual `@` replies and proactive replies send cleanly without quoting.
+   - Casual `chat` replies gently split into 1–3 short bubbles with natural 0.6–1.6s typing cadence (structured replies with code blocks, lists, URLs, or >260 chars are never split).
 
 ## Example `config.yaml`
 ```yaml

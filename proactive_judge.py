@@ -149,6 +149,7 @@ class JudgeDecision:
     reason: str
     reply_hint: str = ""
     relevant_seqs: Optional[list[int]] = None
+    intent: str = "chat"  # "chat" | "task"
     skipped_reason: str = ""
 
 
@@ -156,30 +157,43 @@ _JUDGE_SYSTEM_PROMPT = """你是 QQ 群聊中机器人「{bot_names}」的发言
 请像一个懂分寸、有礼貌、了解群聊氛围的真实群成员一样，结合上下文自主判断：现在是否轮到「{bot_names}」回应，或者她接话是否自然合适？
 
 请严格只输出一个 JSON 对象，格式为：
-{{"score": 0到100之间的整数, "reason": "不超过20字的简短理由", "relevant_seqs": [相关未读消息的整数seq编号]}}
+{{"score": 0到100之间的整数, "intent": "chat"或"task", "reason": "不超过20字的简短理由", "relevant_seqs": [相关未读消息的整数seq编号]}}
 
-打分含义（由你结合语境与社交常识自主把握）：
-- 分数越高（如 70–100）：对话明显指向「{bot_names}」、需要她回应或承接，或由她发言非常自然得体；
-- 分数居中（如 40–69）：可说可不说，视活跃度而定；
-- 分数越低（如 0–39）：别人的对话或无需插嘴，保持安静更合适。
-
-relevant_seqs 筛选规则：
-- 只能从「最新未回复群消息」中带有 [#数字] 标记的条目里挑选，只选理解或回应当前话题真正需要的前文；若最新消息本身已完整，请输出空数组 []。
+字段说明：
+- score（由你结合语境与社交常识自主把握）：
+  - 分数越高（如 70–100）：对话明显指向「{bot_names}」、需要她回应或承接，或由她发言非常自然得体；
+  - 分数居中（如 40–69）：可说可不说，视活跃度而定；
+  - 分数越低（如 0–39）：别人的对话或无需插嘴，保持安静更合适。
+- intent：
+  - "chat"：日常闲聊、打招呼、夸奖、感谢、吐槽、接梗、轻松互动；
+  - "task"：查数据、技术求助、游戏数值/配装查询、翻译、写代码、算题或需要严谨详答的任务。
+- relevant_seqs：
+  - 只能从「最新未回复群消息」中带有 [#数字] 标记的条目里挑选，只选理解或回应当前话题真正需要的前文；若最新消息本身已完整，请输出空数组 []。
 
 不要输出任何 JSON 以外的文字。"""
 
-_CONTEXT_FILTER_SYSTEM_PROMPT = """你是一个 QQ 群聊上下文筛选器。群友刚刚在群里发了一条「当前消息」给机器人「{bot_names}」，请从「候选未读前文」中挑出回答「当前消息」真正需要的相关前文编号。
+_CONTEXT_FILTER_SYSTEM_PROMPT = """你是 QQ 群聊路由器。群友刚刚在群里发了一条「当前消息」给机器人「{bot_names}」，请同时判断：
+1. 这条消息属于日常闲聊("chat")还是查数据/技术求助/工具任务("task")；
+2. 若提供了「候选未读前文」，挑出回答「当前消息」真正需要的相关前文编号。
 
 请严格只输出一个 JSON 对象，格式为：
-{{"relevant_seqs": [相关候选消息的整数seq编号]}}
+{{"intent": "chat"或"task", "relevant_seqs": [相关候选消息的整数seq编号]}}
 
-筛选规则：
-- 只能从「候选未读前文」中带有 [#数字] 标记的条目里挑选。
-- 只选与「当前消息」属于同一话题、或理解「当前消息」所必需的前文（如前文指代、前置讨论、补充条件）。
-- 其他人的无关闲聊、水群、独立话题一律不要选入。
-- 如果「当前消息」本身已独立完整、不需要任何未读前文，请直接输出 {{"relevant_seqs": []}}。
+规则：
+- intent："chat" = 日常闲聊/打招呼/夸奖/接梗/轻松互动；"task" = 查数据/技术求助/游戏数值查询/翻译/写代码/算题/跑工具。
+- relevant_seqs：只能从「候选未读前文」中带有 [#数字] 标记的条目里挑选；若无候选前文或当前消息已独立完整，请输出 []。
 
 不要输出任何 JSON 以外的文字。"""
+
+_INTENT_ONLY_SYSTEM_PROMPT = """请判断群友发给机器人「{bot_names}」的这条消息属于日常闲聊("chat")还是查数据/技术求助/工具任务("task")。
+严格只输出一个 JSON 对象：{{"intent": "chat"或"task"}}。不要输出其他任何文字。"""
+
+
+def _coerce_intent(raw: Any, *, default: str = "chat") -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("chat", "task"):
+        return val
+    return default
 
 
 def _coerce_seq_list(raw_seqs: Any) -> Optional[list[int]]:
@@ -215,11 +229,11 @@ def _extract_json_dict(raw_text: str) -> Optional[dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def _parse_judge_json(raw_text: str) -> tuple[int, str, str, Optional[list[int]]]:
-    """Extract ``(score, reason, reply_hint, relevant_seqs)`` defensively from Judge LLM output."""
+def _parse_judge_json(raw_text: str) -> tuple[int, str, str, Optional[list[int]], str]:
+    """Extract ``(score, reason, reply_hint, relevant_seqs, intent)`` defensively from Judge LLM output."""
     text = (raw_text or "").strip()
     if not text:
-        return 0, "empty judge response", "", None
+        return 0, "empty judge response", "", None, "chat"
     data = _extract_json_dict(text)
     if data is None:
         m = re.search(r'"score"\s*:\s*(\d+)', text)
@@ -228,7 +242,9 @@ def _parse_judge_json(raw_text: str) -> tuple[int, str, str, Optional[list[int]]
         m_seq = re.search(r'"relevant_seqs"\s*:\s*\[([^\]]*)\]', text)
         if m_seq:
             seqs = [int(x) for x in re.findall(r"\d+", m_seq.group(1))]
-        return max(0, min(100, score)), "regex-parsed", "", seqs
+        m_int = re.search(r'"intent"\s*:\s*"(chat|task)"', text, re.I)
+        intent = _coerce_intent(m_int.group(1) if m_int else None, default="chat")
+        return max(0, min(100, score)), "regex-parsed", "", seqs, intent
     try:
         score = int(float(data.get("score", 0)))
     except (TypeError, ValueError):
@@ -237,20 +253,25 @@ def _parse_judge_json(raw_text: str) -> tuple[int, str, str, Optional[list[int]]
     reason = str(data.get("reason", "")).strip()[:80]
     hint = str(data.get("reply_hint", "")).strip()[:120]
     relevant_seqs = _coerce_seq_list(data.get("relevant_seqs"))
-    return score, reason, hint, relevant_seqs
+    intent = _coerce_intent(data.get("intent"), default="chat")
+    return score, reason, hint, relevant_seqs, intent
 
 
-def _parse_filter_json(raw_text: str) -> Optional[list[int]]:
+def _parse_filter_json(raw_text: str) -> tuple[Optional[str], Optional[list[int]]]:
+    """Extract ``(intent, relevant_seqs)`` from classify_and_filter output."""
     text = (raw_text or "").strip()
     if not text:
-        return None
+        return None, None
     data = _extract_json_dict(text)
     if data is not None:
-        return _coerce_seq_list(data.get("relevant_seqs"))
+        raw_int = data.get("intent")
+        intent = _coerce_intent(raw_int, default="") if raw_int is not None else None
+        return (intent or None), _coerce_seq_list(data.get("relevant_seqs"))
+    m_int = re.search(r'"intent"\s*:\s*"(chat|task)"', text, re.I)
     m_seq = re.search(r'"relevant_seqs"\s*:\s*\[([^\]]*)\]', text)
-    if m_seq:
-        return [int(x) for x in re.findall(r"\d+", m_seq.group(1))]
-    return None
+    intent = m_int.group(1).lower() if m_int else None
+    seqs = [int(x) for x in re.findall(r"\d+", m_seq.group(1))] if m_seq else None
+    return intent, seqs
 
 
 class ProactiveJudge:
@@ -423,7 +444,7 @@ class ProactiveJudge:
             if len(dq) >= self.config.max_proactive_per_minute:
                 return JudgeDecision(False, 0, threshold, "", skipped_reason="per_minute_cap")
 
-        score, reason, reply_hint, relevant_seqs = await self._call_judge_llm(
+        score, reason, reply_hint, relevant_seqs, intent = await self._call_judge_llm(
             delivered_entries, undelivered_entries
         )
         should_reply = score >= threshold
@@ -438,6 +459,7 @@ class ProactiveJudge:
             reason=reason,
             reply_hint=reply_hint,
             relevant_seqs=relevant_seqs,
+            intent=intent,
         )
 
     def _build_judge_messages(
@@ -524,18 +546,18 @@ class ProactiveJudge:
         self,
         delivered_entries: list[WindowEntry],
         undelivered_entries: list[WindowEntry],
-    ) -> tuple[int, str, str, Optional[list[int]]]:
+    ) -> tuple[int, str, str, Optional[list[int]], str]:
         try:
             content = await self._post_judge_chat(
                 self._build_judge_messages(delivered_entries, undelivered_entries),
                 max_tokens=512,
             )
             if content is None:
-                return 0, "missing_api_key", "", None
+                return 0, "missing_api_key", "", None, "chat"
             return _parse_judge_json(content)
         except Exception as exc:
             logger.warning("ProactiveJudge LLM request failed (%s): %s", self.config.judge_model.model, exc)
-            return 0, f"judge_error: {type(exc).__name__}", "", None
+            return 0, f"judge_error: {type(exc).__name__}", "", None, "chat"
 
     @staticmethod
     def _fallback_recent_seqs(
@@ -549,6 +571,65 @@ class ProactiveJudge:
         recent = [e.seq for e in undelivered_prior if (ts_now - e.ts) <= max_age_seconds]
         return recent[-max_count:]
 
+    async def classify_intent(
+        self,
+        current_speaker: str,
+        current_text: str,
+        *,
+        timeout: float = 8.0,
+        default: str = "task",
+    ) -> str:
+        """Fast lightweight classification (``chat`` vs ``task``) designed to run in parallel
+        with the main agent on @-mention turns that have no unread prior messages."""
+        bot_names_str = " / ".join(self.config.bot_names or ["小诗"])
+        messages = [
+            {"role": "system", "content": _INTENT_ONLY_SYSTEM_PROMPT.format(bot_names=bot_names_str)},
+            {"role": "user", "content": f"{current_speaker}: {current_text}"},
+        ]
+        try:
+            content = await self._post_judge_chat(messages, max_tokens=192, timeout=timeout)
+            if content is None:
+                return default
+            intent, _ = _parse_filter_json(content)
+            return intent if intent in ("chat", "task") else default
+        except Exception as exc:
+            logger.debug("classify_intent failed (%s); falling back to %s", exc, default)
+            return default
+
+    async def classify_and_filter(
+        self,
+        group_id: str,
+        delivered_entries: list[WindowEntry],
+        undelivered_prior: list[WindowEntry],
+        current_speaker: str,
+        current_text: str,
+        *,
+        timeout: float = 8.0,
+        now: Optional[float] = None,
+    ) -> tuple[str, list[int]]:
+        """Classify ``intent`` (``chat`` vs ``task``) AND select relevant ``seq`` IDs in one call."""
+        if not undelivered_prior:
+            intent = await self.classify_intent(current_speaker, current_text, timeout=timeout, default="task")
+            return intent, []
+        valid_seqs = {e.seq for e in undelivered_prior}
+        try:
+            content = await self._post_judge_chat(
+                self._build_filter_messages(delivered_entries, undelivered_prior, current_speaker, current_text),
+                max_tokens=384,
+                timeout=timeout,
+            )
+            if content is None:
+                return "task", self._fallback_recent_seqs(undelivered_prior, now=now)
+            intent, parsed_seqs = _parse_filter_json(content)
+            eff_intent = intent if intent in ("chat", "task") else "task"
+            if parsed_seqs is None:
+                logger.warning("Smart context filter returned unparseable output for group %s; using recent fallback", group_id)
+                return eff_intent, self._fallback_recent_seqs(undelivered_prior, now=now)
+            return eff_intent, [s for s in parsed_seqs if s in valid_seqs]
+        except Exception as exc:
+            logger.warning("Smart context filter failed for group %s (%s); using recent fallback", group_id, exc)
+            return "task", self._fallback_recent_seqs(undelivered_prior, now=now)
+
     async def filter_relevant_context(
         self,
         group_id: str,
@@ -560,31 +641,12 @@ class ProactiveJudge:
         timeout: float = 8.0,
         now: Optional[float] = None,
     ) -> list[int]:
-        """Select only the ``seq`` IDs from *undelivered_prior* relevant to the current message.
-
-        Used on direct @-mention turns when ``smart_context_filter`` is enabled and
-        unread prior messages exist. Falls back to at most 3 messages within the last
-        180 seconds if the Judge LLM fails or times out.
-        """
-        if not undelivered_prior:
-            return []
-        valid_seqs = {e.seq for e in undelivered_prior}
-        try:
-            content = await self._post_judge_chat(
-                self._build_filter_messages(delivered_entries, undelivered_prior, current_speaker, current_text),
-                max_tokens=384,
-                timeout=timeout,
-            )
-            if content is None:
-                return self._fallback_recent_seqs(undelivered_prior, now=now)
-            parsed = _parse_filter_json(content)
-            if parsed is None:
-                logger.warning("Smart context filter returned unparseable output for group %s; using recent fallback", group_id)
-                return self._fallback_recent_seqs(undelivered_prior, now=now)
-            return [s for s in parsed if s in valid_seqs]
-        except Exception as exc:
-            logger.warning("Smart context filter failed for group %s (%s); using recent fallback", group_id, exc)
-            return self._fallback_recent_seqs(undelivered_prior, now=now)
+        """Backward-compatible wrapper returning only ``relevant_seqs``."""
+        _, seqs = await self.classify_and_filter(
+            group_id, delivered_entries, undelivered_prior, current_speaker, current_text,
+            timeout=timeout, now=now,
+        )
+        return seqs
 
     # ── Runtime state persistence ──
 

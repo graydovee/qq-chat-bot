@@ -62,6 +62,7 @@ from .utils import coerce_list as _coerce_list, build_user_agent, describe_conne
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
 from .group_window import GroupWindowStore
+from .humanize import HumanizeConfig, compute_typing_delay, split_chat_reply
 from .permissions import PermissionManager
 from .proactive_judge import ProactiveConfig, ProactiveJudge
 from .reply_limiter import ReplyLimiter
@@ -231,8 +232,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             passive_max_replies=proactive_cfg.passive_reply_limit,
         )
         self._latest_group_event: dict[str, dict[str, Any]] = {}
-        self._quote_msg_ids: dict[str, None] = {}       # @-mentioned group msg_ids that should quote source
+        self._quote_msg_ids: dict[str, None] = {}       # @-mentioned task msg_ids that should quote source
         self._proactive_msg_ids: dict[str, None] = {}   # proactive group msg_ids that must send without msg_id/quote
+        self.humanize_cfg = HumanizeConfig.from_dict(extra.get("humanize"))
+        self._active_group_intent: dict[str, str] = {}  # group_id -> "chat" | "task"
+        self._pending_intent_tasks: dict[str, tuple[str, asyncio.Task[str]]] = {}
         self._member_aliases_path = get_hermes_home() / "qq_chat_bot_aliases.json"
         self._config_member_aliases: dict[str, str] = {}
         raw_aliases = extra.get("member_aliases")
@@ -988,7 +992,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             }
 
         if mentioned:
-            self._mark_quote_msg_id(msg_id)
             self.proactive_judge.cancel_debounce(group_openid)
             await self._dispatch_group_to_main(
                 d, msg_id, display_text, member, timestamp, is_proactive=False
@@ -1027,7 +1030,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 attachments_summary=att_summary,
                 sender_name=speaker_label,
             )
-        self._mark_quote_msg_id(msg_id)
         self.proactive_judge.cancel_debounce(group_openid)
         await self._dispatch_group_to_main(
             d, msg_id, display_text, member, timestamp, is_proactive=False
@@ -1040,9 +1042,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.debug("[%s] Proactive judge skipped (%s) for group=%s", self._log_tag, decision.skipped_reason, group_openid)
             return
         logger.info(
-            "[%s] Proactive judge group=%s score=%d threshold=%d reply=%s relevant_seqs=%s reason=%s",
+            "[%s] Proactive judge group=%s score=%d threshold=%d intent=%s reply=%s relevant_seqs=%s reason=%s",
             self._log_tag, group_openid, decision.score, decision.threshold,
-            decision.should_reply, decision.relevant_seqs, decision.reason,
+            decision.intent, decision.should_reply, decision.relevant_seqs, decision.reason,
         )
         if not decision.should_reply:
             return
@@ -1057,6 +1059,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             latest["timestamp"],
             is_proactive=True,
             selected_seqs=decision.relevant_seqs,
+            turn_intent=decision.intent,
         )
 
     def _load_member_aliases(self) -> None:
@@ -1175,9 +1178,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         *,
         is_proactive: bool = False,
         selected_seqs: Optional[list[int]] = None,
+        turn_intent: Optional[str] = None,
     ) -> None:
         group_openid = str(d.get("group_openid", ""))
         speaker_label = self.resolve_speaker_label(member)
+
+        # Cancel any stale pending parallel intent task for this group
+        prev_pending = self._pending_intent_tasks.pop(group_openid, None)
+        if prev_pending and not prev_pending[1].done():
+            prev_pending[1].cancel()
+
         if is_proactive:
             self._mark_proactive_msg_id(msg_id)
 
@@ -1186,9 +1196,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # NOT consume unread sliding-window chat messages.
         is_slash_cmd = (not is_proactive) and clean_text.startswith("/")
         if is_slash_cmd:
+            self._active_group_intent[group_openid] = "task"
             final_text = clean_text
         else:
             smart_filter = self.proactive_judge.effective_smart_context_filter(group_openid)
+            resolved_intent: Optional[str] = turn_intent
             if smart_filter:
                 undelivered_prior = self.group_window.peek_undelivered_prior(
                     group_openid, exclude_msg_id=msg_id
@@ -1196,11 +1208,18 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 if not is_proactive:
                     if undelivered_prior:
                         delivered_view, _ = self.group_window.get_judge_view(group_openid)
-                        selected_seqs = await self.proactive_judge.filter_relevant_context(
+                        resolved_intent, selected_seqs = await self.proactive_judge.classify_and_filter(
                             group_openid, delivered_view, undelivered_prior, speaker_label, clean_text
                         )
                     else:
                         selected_seqs = []
+                        # Parallel zero-latency path: classify intent in background while main LLM runs!
+                        self._pending_intent_tasks[group_openid] = (
+                            msg_id,
+                            asyncio.create_task(
+                                self.proactive_judge.classify_intent(speaker_label, clean_text)
+                            ),
+                        )
                 elif selected_seqs is None:
                     selected_seqs = self.proactive_judge._fallback_recent_seqs(undelivered_prior)
                 prior_entries = self.group_window.consume_for_main(
@@ -1208,16 +1227,29 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 )
                 if undelivered_prior:
                     logger.info(
-                        "[%s] Smart context filter (%s) group=%s kept=%d/%d seqs=%s",
+                        "[%s] Smart context filter (%s) group=%s intent=%s kept=%d/%d seqs=%s",
                         self._log_tag,
                         "proactive" if is_proactive else "@-mention",
                         group_openid,
+                        resolved_intent or "pending",
                         len(prior_entries),
                         len(undelivered_prior),
                         [e.seq for e in prior_entries],
                     )
             else:
                 prior_entries = self.group_window.consume_for_main(group_openid, exclude_msg_id=msg_id)
+                if not is_proactive:
+                    self._pending_intent_tasks[group_openid] = (
+                        msg_id,
+                        asyncio.create_task(
+                            self.proactive_judge.classify_intent(speaker_label, clean_text)
+                        ),
+                    )
+
+            if resolved_intent is not None:
+                self._active_group_intent[group_openid] = resolved_intent
+                if (not is_proactive) and resolved_intent == "task":
+                    self._mark_quote_msg_id(msg_id)
 
             current_line = f"{speaker_label}: {clean_text}" if clean_text else f"{speaker_label}:"
             if prior_entries:
@@ -1829,17 +1861,74 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         """True when connected now or after waiting for the listener to reconnect."""
         return self.is_connected or await self._wait_for_reconnection()
 
+    async def _resolve_pending_group_intent(self, group_id: str) -> str:
+        """Await any in-flight parallel ``classify_intent`` task (usually already done)."""
+        pending = self._pending_intent_tasks.pop(group_id, None)
+        if pending is not None:
+            pending_msg_id, task = pending
+            intent = "task"
+            try:
+                intent = await asyncio.wait_for(task, timeout=2.0)
+            except Exception:
+                if not task.done():
+                    task.cancel()
+                intent = "task"
+            self._active_group_intent[group_id] = intent
+            if intent == "task" and pending_msg_id:
+                self._mark_quote_msg_id(pending_msg_id)
+            logger.info(
+                "[%s] Parallel intent resolved group=%s intent=%s quote=%s",
+                self._log_tag, group_id, intent, intent == "task",
+            )
+            return intent
+        return self._active_group_intent.get(group_id, "task")
+
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
-        """Send text/markdown: format, split via truncate_message(), retry transient failures."""
+        """Send text/markdown: format, optionally split casual chat bubbles with typing
+        cadence, or chunk via truncate_message()."""
         del metadata
         if not await self._ensure_connected():
             return self._NOT_CONNECTED
         if not content or not content.strip():
             return SendResult(success=True)
 
-        chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
+        is_group = self._guess_chat_type(chat_id) == "group"
+        formatted = self.format_message(content)
+
+        if is_group:
+            intent = await self._resolve_pending_group_intent(chat_id)
+            if (
+                self.humanize_cfg.enabled
+                and self.humanize_cfg.split_chat_messages
+                and intent == "chat"
+            ):
+                bubbles = split_chat_reply(
+                    formatted,
+                    max_parts=self.humanize_cfg.max_split_parts,
+                    max_total_chars=self.humanize_cfg.max_split_total_chars,
+                )
+                if len(bubbles) > 1:
+                    last_res = SendResult(success=True)
+                    for idx, bubble in enumerate(bubbles):
+                        if idx > 0:
+                            delay = compute_typing_delay(
+                                bubble,
+                                min_s=self.humanize_cfg.typing_delay_min,
+                                max_s=self.humanize_cfg.typing_delay_max,
+                            )
+                            if delay > 0:
+                                await asyncio.sleep(delay)
+                        last_res = await self._send_chunk(chat_id, bubble, reply_to)
+                        if not last_res.success:
+                            return last_res
+                    self.group_window.record_message(
+                        chat_id, self._app_id or "bot", content[:400], role="bot"
+                    )
+                    return last_res
+
+        chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         next_reply_to = reply_to
 
         async def _send_one(chunk: str) -> SendResult:
@@ -1849,7 +1938,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return result
 
         result = await send_chunks(chunks, _send_one)
-        if result.success and self._guess_chat_type(chat_id) == "group":
+        if result.success and is_group:
             self.group_window.record_message(
                 chat_id, self._app_id or "bot", content[:400], role="bot"
             )

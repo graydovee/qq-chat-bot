@@ -177,6 +177,7 @@ async def run_eval(cases_path: Path, output_md: Path, output_json: Path) -> None
             "expect_reply_at_50": sc.expect_reply_at_50,
             "expect_relevant_seqs": sc.expect_relevant_seqs,
             "score": dec.score,
+            "intent": dec.intent,
             "reply_at_30": dec.score >= heat_to_threshold(30),
             "reply_at_50": dec.should_reply,
             "reply_at_70": dec.score >= heat_to_threshold(70),
@@ -189,7 +190,7 @@ async def run_eval(cases_path: Path, output_md: Path, output_json: Path) -> None
         results.append({"scenario": sc, "record": rec})
         status_tag = "PASS" if overall_ok is True else ("OBS" if overall_ok is None else "FAIL")
         print(
-            f"[{status_tag}] {sc.id} {sc.title}: score={dec.score} reply@50={dec.should_reply} "
+            f"[{status_tag}] {sc.id} {sc.title}: score={dec.score} intent={dec.intent} reply@50={dec.should_reply} "
             f"picked={picked_seqs} ({latency_ms}ms) reason={dec.reason}"
         )
 
@@ -224,8 +225,8 @@ async def run_eval(cases_path: Path, output_md: Path, output_json: Path) -> None
         "",
         "## 一、汇总结果表",
         "",
-        "| ID | 类别 | 场景 | 得分 | heat=30 | heat=50 | heat=70 | 智能筛选 picked | 耗时 | 判定 | Judge 理由 |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| ID | 类别 | 场景 | 得分 | 意图 | heat=30 | heat=50 | heat=70 | 智能筛选 picked | 耗时 | 判定 | Judge 理由 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for item in results:
         rec = item["record"]
@@ -234,7 +235,7 @@ async def run_eval(cases_path: Path, output_md: Path, output_json: Path) -> None
         h70 = "✅" if rec["reply_at_70"] else "—"
         verdict = "✅ PASS" if rec["passed"] is True else ("🔍 观察" if rec["passed"] is None else "❌ FAIL")
         lines.append(
-            f"| {rec['id']} | {rec['category']} | {rec['title']} | **{rec['score']}** | {h30} | {h50} | {h70} | "
+            f"| {rec['id']} | {rec['category']} | {rec['title']} | **{rec['score']}** | `{rec['intent']}` | {h30} | {h50} | {h70} | "
             f"`{rec['picked_seqs']}` | {rec['latency_ms']}ms | {verdict} | {rec['reason']} |"
         )
 
