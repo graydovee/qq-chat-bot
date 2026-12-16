@@ -63,6 +63,7 @@ from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
 from .group_window import GroupWindowStore
 from .humanize import HumanizeConfig, compute_typing_delay, split_chat_reply
+from .image_describer import ImageDescriber, VisionModelConfig
 from .permissions import PermissionManager
 from .proactive_judge import ProactiveConfig, ProactiveJudge
 from .reply_limiter import ReplyLimiter
@@ -228,6 +229,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             proactive_cfg,
             runtime_state_path=get_hermes_home() / "qq_chat_bot_runtime.json",
         )
+        vision_cfg = VisionModelConfig.resolve(
+            proactive_cfg.vision_model,
+            hermes_config_path=get_hermes_home() / "config.yaml",
+            fallback_base_url=proactive_cfg.judge_model.base_url,
+            fallback_api_key_env=proactive_cfg.judge_model.api_key_env,
+            fallback_api_key=proactive_cfg.judge_model.api_key,
+            fallback_headers=proactive_cfg.judge_model.extra_headers,
+        )
+        self.image_describer = ImageDescriber(vision_cfg)
+        self._pending_image_tasks: dict[str, asyncio.Task[None]] = {}
         self.reply_limiter = ReplyLimiter(
             passive_max_replies=proactive_cfg.passive_reply_limit,
         )
@@ -316,6 +327,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         set_active_adapter(None)
         for gid in list(self._latest_group_event.keys()):
             self.proactive_judge.cancel_debounce(gid)
+        for task in list(self._pending_image_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._pending_image_tasks.clear()
         self._mark_disconnected()
         await cancel_task(self._listen_task)
         await cancel_task(self._heartbeat_task)
@@ -945,10 +960,146 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             chat_id=user_openid, qq_chat_type="c2c", user_id=user_openid, chat_type="dm")
 
     @staticmethod
-    def _summarize_attachments(attachments: Any) -> str:
+    def _extract_window_attachments(attachments: Any) -> list[dict[str, Any]]:
+        """Keep compact attachment metadata for the group sliding window."""
+        if not isinstance(attachments, list) or not attachments:
+            return []
+        out: list[dict[str, Any]] = []
+        for att in attachments:
+            if not isinstance(att, dict):
+                continue
+            url = str(att.get("url") or "").strip()
+            if not url:
+                continue
+            item: dict[str, Any] = {
+                "content_type": str(att.get("content_type") or "").strip().lower(),
+                "url": url,
+            }
+            for key in ("filename", "asr_refer_text", "voice_wav_url"):
+                val = att.get(key)
+                if isinstance(val, str) and val.strip():
+                    item[key] = val.strip()
+            out.append(item)
+        return out
+
+    @staticmethod
+    def _has_image_attachments(attachments: Any) -> bool:
+        if not isinstance(attachments, list):
+            return False
+        return any(
+            isinstance(a, dict)
+            and str(a.get("content_type") or "").strip().lower().startswith("image/")
+            and str(a.get("url") or "").strip()
+            for a in attachments
+        )
+
+    @classmethod
+    def _summarize_attachments(cls, attachments: Any) -> str:
         if not isinstance(attachments, list) or not attachments:
             return ""
-        return f"[附件×{len(attachments)}]"
+        img_cnt = voice_cnt = video_cnt = 0
+        files: list[str] = []
+        for att in attachments:
+            if not isinstance(att, dict):
+                continue
+            ct = str(att.get("content_type") or "").strip().lower()
+            fn = str(att.get("filename") or "").strip()
+            if ct.startswith("image/"):
+                img_cnt += 1
+            elif cls._is_voice_content_type(ct, fn):
+                voice_cnt += 1
+            elif ct.startswith("video/"):
+                video_cnt += 1
+            else:
+                files.append(fn or ct or "文件")
+        parts: list[str] = []
+        if img_cnt == 1:
+            parts.append("[图片]")
+        elif img_cnt > 1:
+            parts.append(f"[图片×{img_cnt}]")
+        if voice_cnt == 1:
+            parts.append("[语音]")
+        elif voice_cnt > 1:
+            parts.append(f"[语音×{voice_cnt}]")
+        if video_cnt == 1:
+            parts.append("[视频]")
+        elif video_cnt > 1:
+            parts.append(f"[视频×{video_cnt}]")
+        for f in files:
+            parts.append(f"[文件: {f}]")
+        return " ".join(parts) if parts else f"[附件×{len(attachments)}]"
+
+    def _schedule_group_image_preprocess(
+        self, group_openid: str, msg_id: str, attachments: list[dict[str, Any]]
+    ) -> None:
+        """Download, cache, and caption inbound group images in the background for Judge."""
+        if not msg_id or msg_id in self._pending_image_tasks:
+            return
+        image_atts = [
+            a for a in attachments
+            if str(a.get("content_type") or "").strip().lower().startswith("image/")
+            and str(a.get("url") or "").strip()
+        ]
+        if not image_atts:
+            return
+
+        async def _runner() -> None:
+            try:
+                cached_images: list[dict[str, str]] = []
+                for att in image_atts:
+                    ct = str(att.get("content_type") or "image/jpeg").strip().lower()
+                    url = str(att.get("url") or "").strip()
+                    if url.startswith("//"):
+                        url = f"https:{url}"
+                    filename = str(att.get("filename") or "")
+                    try:
+                        cached_path = await self._download_and_cache(url, ct, filename)
+                    except Exception as exc:
+                        logger.debug("[%s] Group image cache failed (%s): %s", self._log_tag, msg_id, exc)
+                        continue
+                    if not cached_path or not os.path.isfile(cached_path):
+                        continue
+                    caption = await self.image_describer.describe(cached_path, ct or "image/jpeg")
+                    cached_images.append({
+                        "path": cached_path,
+                        "media_type": ct or "image/jpeg",
+                        "caption": caption or "",
+                    })
+                if cached_images:
+                    self.group_window.update_entry_images(group_openid, msg_id, cached_images)
+                    logger.info(
+                        "[%s] Preprocessed %d group image(s) group=%s msg_id=%s captioned=%d",
+                        self._log_tag,
+                        len(cached_images),
+                        group_openid,
+                        msg_id,
+                        sum(1 for im in cached_images if im.get("caption")),
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("[%s] Group image preprocess failed for %s", self._log_tag, msg_id, exc_info=True)
+            finally:
+                self._pending_image_tasks.pop(msg_id, None)
+
+        task = self._create_task(_runner())
+        if task is not None:
+            self._pending_image_tasks[msg_id] = task
+
+    async def _await_pending_group_images(self, group_openid: str, *, timeout: float = 12.0) -> None:
+        """Wait for any in-flight image caption tasks for *group_openid* before Judge reads the window."""
+        entries = self.group_window.peek_recent(group_openid)
+        tasks = [
+            self._pending_image_tasks[e.msg_id]
+            for e in entries
+            if e.msg_id and e.msg_id in self._pending_image_tasks and not self._pending_image_tasks[e.msg_id].done()
+        ]
+        if not tasks:
+            return
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.debug("[%s] Timed out waiting for %d image preprocess task(s) in group=%s", self._log_tag, len(tasks), group_openid)
 
     async def _handle_group_all_message(self, d, msg_id, content, author, timestamp) -> None:
         """Handle GROUP_MESSAGE_CREATE (full group stream): record in sliding window,
@@ -979,7 +1130,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         clean_text = self._strip_at_mention(content)
         is_slash_cmd = mentioned and clean_text.startswith("/")
         display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text)
-        att_summary = self._summarize_attachments(d.get("attachments"))
+        window_atts = self._extract_window_attachments(d.get("attachments"))
+        att_summary = self._summarize_attachments(window_atts)
         speaker_label = self.resolve_speaker_label(member)
 
         if not is_slash_cmd:
@@ -991,7 +1143,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 role="user",
                 attachments_summary=att_summary,
                 sender_name=speaker_label,
+                attachments=window_atts,
             )
+            if not mentioned and self._has_image_attachments(window_atts):
+                self._schedule_group_image_preprocess(group_openid, msg_id, window_atts)
             self._latest_group_event[group_openid] = {
                 "d": d,
                 "msg_id": msg_id,
@@ -1035,7 +1190,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         clean_text = self._strip_at_mention(content)
         is_slash_cmd = clean_text.startswith("/")
         display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text)
-        att_summary = self._summarize_attachments(d.get("attachments"))
+        window_atts = self._extract_window_attachments(d.get("attachments"))
+        att_summary = self._summarize_attachments(window_atts)
         speaker_label = self.resolve_speaker_label(member)
         if not is_slash_cmd:
             self.group_window.record_message(
@@ -1046,6 +1202,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 role="user",
                 attachments_summary=att_summary,
                 sender_name=speaker_label,
+                attachments=window_atts,
             )
         self.proactive_judge.cancel_debounce(group_openid)
         await self._dispatch_group_to_main(
@@ -1053,6 +1210,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         )
 
     async def _run_proactive_judge(self, group_openid: str) -> None:
+        await self._await_pending_group_images(group_openid)
         delivered, undelivered = self.group_window.get_judge_view(group_openid)
         decision = await self.proactive_judge.evaluate(group_openid, delivered, undelivered)
         if decision.skipped_reason:
@@ -1150,7 +1308,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     self._auto_member_nicks[uid] = nick
 
     def _format_mentions_in_text(self, text: str) -> str:
-        """Replace inline ``<@OPENID>`` mentions with ``@<nick>[<last6>]`` for readable context."""
+        """Replace inline ``<@OPENID>`` mentions with ``@<nick>(<last6>)`` for readable context."""
         if not text or "<@" not in text:
             return text
         def _repl(match: re.Match[str]) -> str:
@@ -1161,7 +1319,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return re.sub(r"<@!?([A-Za-z0-9_-]{3,64})>", _repl, text)
 
     def resolve_speaker_label(self, member_openid: str) -> str:
-        """Format group member as ``<nick>[<openid[-6:]>]`` (always includes short OpenID)."""
+        """Format group member as ``<nick>(<openid[-6:]>)`` (stable identity across nick changes)."""
         raw = str(member_openid or "").strip()
         if not raw:
             return "群友"
@@ -1169,7 +1327,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         suffix = upper[-6:]
         aliases = self.list_member_aliases()
         nick = aliases.get(upper) or aliases.get(suffix) or self._auto_member_nicks.get(upper) or "群友"
-        return f"{nick}[{suffix}]"
+        return f"{nick}({suffix})"
 
     def _mark_quote_msg_id(self, msg_id: str) -> None:
         if not msg_id:
@@ -1212,10 +1370,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # verbatim starting with "/" so command routing triggers, and should
         # NOT consume unread sliding-window chat messages.
         is_slash_cmd = (not is_proactive) and clean_text.startswith("/")
+        extra_image_urls: list[str] = []
+        extra_image_types: list[str] = []
+        ingest_attachments = d.get("attachments")
         if is_slash_cmd:
             self._active_group_intent[group_openid] = "task"
             final_text = clean_text
         else:
+            await self._await_pending_group_images(group_openid)
             smart_filter = self.proactive_judge.effective_smart_context_filter(group_openid)
             resolved_intent: Optional[str] = turn_intent
             if smart_filter:
@@ -1268,19 +1430,106 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 if (not is_proactive) and resolved_intent == "task":
                     self._mark_quote_msg_id(msg_id)
 
-            current_line = f"{speaker_label}: {clean_text}" if clean_text else f"{speaker_label}:"
+            pass_images = self.proactive_judge.config.pass_images_to_main
+            max_ctx_imgs = self.proactive_judge.config.max_context_images
+            media_labels_by_seq: dict[int, list[str]] = {}
+            if pass_images and prior_entries and max_ctx_imgs > 0:
+                for entry in prior_entries:
+                    if len(extra_image_urls) >= max_ctx_imgs:
+                        break
+                    entry_imgs: list[tuple[str, str]] = []
+                    if entry.cached_images:
+                        for im in entry.cached_images:
+                            p = str(im.get("path") or "")
+                            mt = str(im.get("media_type") or "image/jpeg")
+                            if p and os.path.isfile(p):
+                                entry_imgs.append((p, mt))
+                    if not entry_imgs and self._has_image_attachments(entry.attachments):
+                        att_res = await self._process_attachments(entry.attachments)
+                        entry_imgs = list(zip(att_res["image_urls"], att_res["image_media_types"]))
+                    if entry_imgs:
+                        labels: list[str] = []
+                        for p, mt in entry_imgs:
+                            if len(extra_image_urls) >= max_ctx_imgs:
+                                break
+                            extra_image_urls.append(p)
+                            extra_image_types.append(mt)
+                            labels.append(f"[图片 #{len(extra_image_urls)}]")
+                        if labels:
+                            media_labels_by_seq[entry.seq] = labels
+
+            current_body = clean_text
+            current_entry = self.group_window.get_entry_by_msg_id(group_openid, msg_id)
+            if current_entry and current_entry.cached_images:
+                if pass_images:
+                    cur_labels: list[str] = []
+                    for im in current_entry.cached_images:
+                        p = str(im.get("path") or "")
+                        mt = str(im.get("media_type") or "image/jpeg")
+                        if p and os.path.isfile(p):
+                            extra_image_urls.append(p)
+                            extra_image_types.append(mt)
+                            cur_labels.append(f"[图片 #{len(extra_image_urls)}]")
+                    if cur_labels:
+                        current_body = f"{current_body} {' '.join(cur_labels)}".strip()
+                        # Images already cached & attached via extra_image_urls; keep only non-image attachments.
+                        if isinstance(ingest_attachments, list):
+                            ingest_attachments = [
+                                a for a in ingest_attachments
+                                if not (
+                                    isinstance(a, dict)
+                                    and str(a.get("content_type") or "").strip().lower().startswith("image/")
+                                )
+                            ]
+                else:
+                    cap_parts = [
+                        f"[图片: {im['caption']}]" if im.get("caption") else "[图片]"
+                        for im in current_entry.cached_images
+                    ]
+                    current_body = f"{current_body} {' '.join(cap_parts)}".strip()
+                    if isinstance(ingest_attachments, list):
+                        ingest_attachments = [
+                            a for a in ingest_attachments
+                            if not (
+                                isinstance(a, dict)
+                                and str(a.get("content_type") or "").strip().lower().startswith("image/")
+                            )
+                        ]
+            elif (not pass_images) and self._has_image_attachments(ingest_attachments):
+                # Manual pass_images_to_main=False on a direct @-mention image: describe & drop raw image.
+                att_res = await self._process_attachments(ingest_attachments)
+                cap_parts: list[str] = []
+                for p, mt in zip(att_res["image_urls"], att_res["image_media_types"]):
+                    cap = await self.image_describer.describe(p, mt)
+                    cap_parts.append(f"[图片: {cap}]" if cap else "[图片]")
+                if cap_parts:
+                    current_body = f"{current_body} {' '.join(cap_parts)}".strip()
+                if isinstance(ingest_attachments, list):
+                    ingest_attachments = [
+                        a for a in ingest_attachments
+                        if not (
+                            isinstance(a, dict)
+                            and str(a.get("content_type") or "").strip().lower().startswith("image/")
+                        )
+                    ]
+
+            ts_str = self._parse_qq_timestamp(timestamp).astimezone().strftime("%H:%M")
+            current_line = f"[{ts_str}] {speaker_label}: {current_body}" if current_body else f"[{ts_str}] {speaker_label}:"
             if prior_entries:
-                context_block = self.group_window.format_context_block(prior_entries)
-                final_text = f"{context_block}\n\n[当前消息]\n{current_line}"
+                context_block = self.group_window.format_context_block(
+                    prior_entries, media_labels_by_seq=media_labels_by_seq
+                )
+                final_text = f"{context_block}\n---\n{current_line}"
             else:
-                final_text = f"[群聊消息] {current_line}"
+                final_text = current_line
 
         self.permissions.bind_group_turn(group_openid, member)
         self.proactive_judge.mark_busy(group_openid)
         try:
             await self._ingest(
-                d, msg_id, final_text, d.get("attachments"), timestamp,
+                d, msg_id, final_text, ingest_attachments, timestamp,
                 chat_id=group_openid, qq_chat_type="group", user_id=member, chat_type="group",
+                extra_image_urls=extra_image_urls, extra_image_media_types=extra_image_types,
             )
         finally:
             self.proactive_judge.mark_idle(group_openid)
@@ -1335,7 +1584,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def _ingest(
         self, d: dict[str, Any], msg_id: str, content: str, attachments: Any, timestamp: str, *,
-        chat_id: str, qq_chat_type: str, verbose: bool = False, **source_kwargs: Any) -> None:
+        chat_id: str, qq_chat_type: str, verbose: bool = False,
+        extra_image_urls: Optional[list[str]] = None,
+        extra_image_media_types: Optional[list[str]] = None,
+        **source_kwargs: Any) -> None:
         """Shared inbound tail: fold attachment transcripts/file info and quoted context
         into the text, drop empty events, remember the QQ chat kind and dispatch."""
         att = await self._process_attachments(attachments)
@@ -1345,7 +1597,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             text = self._append_block(text, "\n".join(voice_transcripts))
         if att["attachment_info"]:
             text = self._append_block(text, att["attachment_info"])
-        image_urls, image_media_types = att["image_urls"], att["image_media_types"]
+        image_urls = list(extra_image_urls or []) + list(att["image_urls"])
+        image_media_types = list(extra_image_media_types or []) + list(att["image_media_types"])
         if verbose:
             logger.info("[%s] After processing: images=%d, voice=%d", self._log_tag, len(image_urls), len(voice_transcripts))
 

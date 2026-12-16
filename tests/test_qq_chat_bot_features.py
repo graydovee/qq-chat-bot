@@ -43,6 +43,7 @@ rl_mod = _load_pkg_module("reply_limiter")
 pj_mod = _load_pkg_module("proactive_judge")
 perm_mod = _load_pkg_module("permissions")
 hum_mod = _load_pkg_module("humanize")
+img_mod = _load_pkg_module("image_describer")
 
 GroupWindowStore = gw_mod.GroupWindowStore
 ReplyLimiter = rl_mod.ReplyLimiter
@@ -54,6 +55,8 @@ PermissionManager = perm_mod.PermissionManager
 extract_member_key = perm_mod.extract_member_key
 split_chat_reply = hum_mod.split_chat_reply
 compute_typing_delay = hum_mod.compute_typing_delay
+VisionModelConfig = img_mod.VisionModelConfig
+ImageDescriber = img_mod.ImageDescriber
 
 
 # ── GroupWindowStore tests ──
@@ -423,5 +426,117 @@ class TestHumanize:
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         cfg = ProactiveConfig.from_dict({"enabled": True, "judge_model": {"api_key": "k"}})
         judge = ProactiveJudge(cfg, http_client=client)
-        assert asyncio.run(judge.classify_intent("Alice[A00001]", "晚上好呀")) == "chat"
+        assert asyncio.run(judge.classify_intent("Alice(A00001)", "晚上好呀")) == "chat"
         asyncio.run(client.aclose())
+
+
+class TestImageDescriberAndGroupMedia:
+    def test_vision_config_resolves_from_hermes_auxiliary(self, tmp_path, monkeypatch):
+        cfg_file = tmp_path / "config.yaml"
+        cfg_file.write_text(
+            "auxiliary:\n"
+            "  vision:\n"
+            "    provider: custom\n"
+            "    model: glm-5.3-flash\n"
+            "    base_url: https://opencode.ai/zen/go/v1\n"
+            "custom_providers:\n"
+            "  - name: opencode\n"
+            "    base_url: https://opencode.ai/zen/go/v1\n"
+            "    key_env: OPENCODE_API_KEY\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("OPENCODE_API_KEY", "sk-test-opencode")
+        vcfg = VisionModelConfig.resolve(None, hermes_config_path=cfg_file)
+        assert vcfg.is_configured is True
+        assert vcfg.model == "glm-5.3-flash"
+        assert vcfg.api_key_env == "OPENCODE_API_KEY"
+        assert vcfg.extra_headers.get("x-opencode-session") == "hermes-qq-vision"
+
+        disabled = VisionModelConfig.resolve({"enabled": False}, hermes_config_path=cfg_file)
+        assert disabled.is_configured is False
+
+    def test_image_describer_success_and_failure_fallback(self, tmp_path):
+        img_file = tmp_path / "gear.png"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        def ok_handler(request):
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["model"] == "glm-5.3-flash"
+            parts = body["messages"][0]["content"]
+            assert any(p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "“PoE2 暗金单手剑截图，展示物理伤害和暴击词条”"}}]})
+
+        vcfg = VisionModelConfig(
+            enabled=True,
+            base_url="https://opencode.ai/zen/go/v1",
+            api_key="sk-test",
+            model="glm-5.3-flash",
+        )
+        client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+        describer = ImageDescriber(vcfg, http_client=client)
+        cap = asyncio.run(describer.describe(str(img_file), "image/png"))
+        assert cap == "PoE2 暗金单手剑截图，展示物理伤害和暴击词条"
+        asyncio.run(client.aclose())
+
+        def err_handler(request):
+            return httpx.Response(502, text="bad gateway")
+
+        client2 = httpx.AsyncClient(transport=httpx.MockTransport(err_handler))
+        describer2 = ImageDescriber(vcfg, http_client=client2)
+        assert asyncio.run(describer2.describe(str(img_file), "image/png")) is None
+        asyncio.run(client2.aclose())
+
+    def test_window_cached_images_judge_caption_and_main_placeholder(self, tmp_path):
+        win_path = tmp_path / "windows.json"
+        store = GroupWindowStore(max_messages=20, ttl_seconds=1800, persist_path=win_path)
+        now = 1_796_900_000.0
+        store.record_message(
+            "g1",
+            "USER_000000BB3745",
+            "",
+            msg_id="m_img",
+            ts=now,
+            attachments_summary="[图片]",
+            sender_name="Alice(BB3745)",
+            attachments=[{"content_type": "image/jpeg", "url": "https://cdn.example/1.jpg"}],
+        )
+        ok = store.update_entry_images(
+            "g1",
+            "m_img",
+            [{"path": "/tmp/cache/1.jpg", "media_type": "image/jpeg", "caption": "PoE2 暗金剑装备面板"}],
+        )
+        assert ok is True
+
+        # Judge view renders caption text directly without needing raw images
+        _, undeliv = store.get_judge_view("g1", now=now + 5)
+        assert len(undeliv) == 1
+        judge_line = undeliv[0].format_line(include_seq=True)
+        assert "[#1 " in judge_line
+        assert "Alice(BB3745): [图片: PoE2 暗金剑装备面板]" in judge_line
+
+        # Main agent with pass_images_to_main=True gets clean placeholder [图片 #1]
+        block_with_raw = store.format_context_block(undeliv, media_labels_by_seq={1: ["[图片 #1]"]})
+        assert block_with_raw.startswith("[近期群聊]\n")
+        assert "Alice(BB3745): [图片 #1]" in block_with_raw
+        assert "暗金剑装备面板" not in block_with_raw
+
+        # Main agent with pass_images_to_main=False gets caption text directly
+        block_text_only = store.format_context_block(undeliv)
+        assert "Alice(BB3745): [图片: PoE2 暗金剑装备面板]" in block_text_only
+
+        # Persistence reloads cached_images and attachments cleanly
+        with mock.patch("time.time", return_value=now + 10):
+            store2 = GroupWindowStore(max_messages=20, ttl_seconds=1800, persist_path=win_path)
+        reloaded = store2.get_entry_by_msg_id("g1", "m_img")
+        assert reloaded is not None
+        assert reloaded.cached_images[0]["caption"] == "PoE2 暗金剑装备面板"
+        assert reloaded.attachments[0]["url"] == "https://cdn.example/1.jpg"
+
+    def test_proactive_config_pass_images_default_and_override(self):
+        default_cfg = ProactiveConfig.from_dict({})
+        assert default_cfg.pass_images_to_main is True
+        assert default_cfg.max_context_images == 4
+
+        disabled_cfg = ProactiveConfig.from_dict({"pass_images_to_main": False, "max_context_images": 2})
+        assert disabled_cfg.pass_images_to_main is False
+        assert disabled_cfg.max_context_images == 2

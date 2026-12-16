@@ -89,6 +89,9 @@ class ProactiveConfig:
     cooldown_seconds: float = 0.0
     max_proactive_per_minute: int = 6
     passive_reply_limit: int = 5
+    pass_images_to_main: bool = True
+    max_context_images: int = 4
+    vision_model: Optional[dict[str, Any]] = None
     judge_model: JudgeModelConfig = field(default_factory=JudgeModelConfig)
     groups: dict[str, GroupProactiveOverride] = field(default_factory=dict)
 
@@ -136,6 +139,9 @@ class ProactiveConfig:
             cooldown_seconds=max(0.0, float(raw.get("cooldown_seconds", 0.0))),
             max_proactive_per_minute=max(1, int(raw.get("max_proactive_per_minute", 6))),
             passive_reply_limit=max(1, int(raw.get("passive_reply_limit", 5))),
+            pass_images_to_main=bool(raw.get("pass_images_to_main", True)),
+            max_context_images=max(0, int(raw.get("max_context_images", 4))),
+            vision_model=raw.get("vision_model") if isinstance(raw.get("vision_model"), dict) else None,
             judge_model=jm,
             groups=groups_out,
         )

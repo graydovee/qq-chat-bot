@@ -43,20 +43,37 @@ class WindowEntry:
     msg_id: str = ""
     attachments_summary: str = ""
     sender_name: str = ""
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    cached_images: list[dict[str, str]] = field(default_factory=list)
 
-    def format_line(self, *, include_seq: bool = False) -> str:
-        ts_str = datetime.fromtimestamp(self.ts).strftime("%H:%M:%S")
+    def format_line(
+        self,
+        *,
+        include_seq: bool = False,
+        media_labels: Optional[list[str]] = None,
+    ) -> str:
+        ts_str = datetime.fromtimestamp(self.ts).strftime("%H:%M")
         if self.role == "bot":
             who = "小诗"
         elif self.sender_name:
             who = self.sender_name
         else:
             who = f"群友({self.sender_id[-6:]})"
+        parts: list[str] = []
         body = self.content.strip()
-        if self.attachments_summary:
-            body = f"{body} {self.attachments_summary}".strip()
+        if body:
+            parts.append(body)
+        if media_labels is not None:
+            parts.extend(lbl for lbl in media_labels if lbl)
+        elif self.cached_images:
+            for img in self.cached_images:
+                cap = str(img.get("caption") or "").strip()
+                parts.append(f"[图片: {cap}]" if cap else "[图片]")
+        elif self.attachments_summary:
+            parts.append(self.attachments_summary.strip())
+        rendered = " ".join(parts).strip()
         prefix = f"[#{self.seq} {ts_str}]" if include_seq else f"[{ts_str}]"
-        return f"{prefix} {who}: {body}"
+        return f"{prefix} {who}: {rendered}"
 
 
 @dataclass
@@ -109,6 +126,8 @@ class GroupWindowStore:
         ts: Optional[float] = None,
         attachments_summary: str = "",
         sender_name: str = "",
+        attachments: Optional[list[dict[str, Any]]] = None,
+        cached_images: Optional[list[dict[str, str]]] = None,
     ) -> Optional[WindowEntry]:
         """Append a message to the group's sliding window.
 
@@ -118,7 +137,9 @@ class GroupWindowStore:
             return None
         clean_content = (content or "").strip()
         clean_att = (attachments_summary or "").strip()
-        if not clean_content and not clean_att:
+        clean_atts = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
+        clean_imgs = [dict(im) for im in (cached_images or []) if isinstance(im, dict)]
+        if not clean_content and not clean_att and not clean_atts and not clean_imgs:
             return None
 
         now = time.time() if ts is None else float(ts)
@@ -138,6 +159,8 @@ class GroupWindowStore:
                 msg_id=str(msg_id or ""),
                 attachments_summary=clean_att,
                 sender_name=str(sender_name or "").strip(),
+                attachments=clean_atts,
+                cached_images=clean_imgs,
             )
             state.next_seq += 1
             state.last_active_ts = max(state.last_active_ts, now)
@@ -147,6 +170,39 @@ class GroupWindowStore:
             self._prune(state, now)
             self._save_locked()
             return entry
+
+    def update_entry_images(
+        self,
+        group_id: str,
+        msg_id: str,
+        cached_images: list[dict[str, str]],
+    ) -> bool:
+        """Attach preprocessed ``cached_images`` (path + media_type + caption) to an existing entry."""
+        if not self.enabled or not group_id or not msg_id:
+            return False
+        with self._lock:
+            state = self._groups.get(group_id)
+            if not state:
+                return False
+            for entry in reversed(state.entries):
+                if entry.msg_id == msg_id:
+                    entry.cached_images = [dict(im) for im in cached_images if isinstance(im, dict)]
+                    self._save_locked()
+                    return True
+            return False
+
+    def get_entry_by_msg_id(self, group_id: str, msg_id: str) -> Optional[WindowEntry]:
+        """Look up an active window entry by ``msg_id``."""
+        if not self.enabled or not group_id or not msg_id:
+            return None
+        with self._lock:
+            state = self._groups.get(group_id)
+            if not state:
+                return None
+            for entry in reversed(state.entries):
+                if entry.msg_id == msg_id:
+                    return entry
+            return None
 
     def get_judge_view(
         self, group_id: str, *, now: Optional[float] = None
@@ -277,11 +333,16 @@ class GroupWindowStore:
                 self._save_locked()
 
     @staticmethod
-    def format_context_block(entries: list[WindowEntry]) -> str:
+    def format_context_block(
+        entries: list[WindowEntry],
+        *,
+        media_labels_by_seq: Optional[dict[int, list[str]]] = None,
+    ) -> str:
         if not entries:
             return ""
-        lines = [e.format_line() for e in entries]
-        return "[群聊近期未读上下文]\n" + "\n".join(lines)
+        labels_map = media_labels_by_seq or {}
+        lines = [e.format_line(media_labels=labels_map.get(e.seq)) for e in entries]
+        return "[近期群聊]\n" + "\n".join(lines)
 
     def clear(self, group_id: str) -> None:
         with self._lock:
@@ -353,6 +414,10 @@ class GroupWindowStore:
                 if not isinstance(item, dict):
                     continue
                 try:
+                    raw_atts = item.get("attachments")
+                    atts = [dict(a) for a in raw_atts if isinstance(a, dict)] if isinstance(raw_atts, list) else []
+                    raw_imgs = item.get("cached_images")
+                    imgs = [dict(im) for im in raw_imgs if isinstance(im, dict)] if isinstance(raw_imgs, list) else []
                     entries.append(WindowEntry(
                         seq=int(item["seq"]),
                         ts=float(item["ts"]),
@@ -362,6 +427,8 @@ class GroupWindowStore:
                         msg_id=str(item.get("msg_id", "")),
                         attachments_summary=str(item.get("attachments_summary", "")),
                         sender_name=str(item.get("sender_name", "")),
+                        attachments=atts,
+                        cached_images=imgs,
                     ))
                 except (KeyError, TypeError, ValueError):
                     continue
