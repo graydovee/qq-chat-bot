@@ -174,10 +174,9 @@ _JUDGE_SYSTEM_PROMPT = """你是 QQ 群聊中机器人「{bot_names}」的发言
   - "others"：明确是群友之间互相交流，对话对象是别的群友；
   - "group"：面向群里所有人抛出话题、提问或感慨；
   - "unclear"：对象不明确（如纯笑声、单字感叹等）。
-- score（结合 addressed_to 与语境打分）：
-  - addressed_to 为 "bot" 时，对方正在跟「{bot_names}」说话（即使是开玩笑或打趣），按正常社交礼貌都应自然回应（75–100）；
-  - addressed_to 为 "group" 时，视话题是否需要帮忙或自然接话而定（40–75）；
-  - addressed_to 为 "others" 或 "unclear" 时，别人的对话或无需插嘴，保持安静更合适（0–35）。
+- score（结合 addressed_to 与语境自主打分）：
+  - addressed_to 为 "bot" 时，对方正在跟「{bot_names}」说话（即使是开玩笑或打趣），按正常社交礼貌应自然回应，请打高分（75–100）；
+  - 其他情况（"group" / "others" / "unclear"），请结合群聊氛围与常识自行判断是否适合「{bot_names}」插话，自由给出 0–100 之间的分数。
 - intent：
   - "chat"：日常闲聊、打招呼、夸奖、感谢、吐槽、开玩笑、接梗、轻松互动；
   - "task"：查数据、技术求助、游戏数值/配装查询、翻译、写代码、算题或需要严谨详答的任务。
