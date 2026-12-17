@@ -126,6 +126,13 @@ _STT_PROVIDER_BASE_URLS = {
     "openai": "https://api.openai.com/v1",
     "glm": "https://open.bigmodel.cn/api/coding/paas/v4"}
 _AUDIO_URL_EXTENSIONS = {".silk", ".amr", ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac"}
+_QQ_FACE_TAG_RE = re.compile(r"<faceType=\d+[^>]*>")
+_QQ_GROUP_CHANNEL_PROMPT = (
+    "当前为 QQ 群聊，每条群消息的格式为 `[HH:MM] 昵称 [身份:..., id:短ID]: 内容`（普通群员省略身份字段）。\n"
+    "- `昵称` 是群友的显示名，称呼对方时请使用昵称或你记住的外号；\n"
+    "- `id:...` 仅用于区分不同群友（防止对方改昵称后认错人），聊天时不要把 id 当作称呼念出来；\n"
+    "- `身份:...` 表示对方在群里的权限/角色（如主人、管理员）。"
+)
 
 
 class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
@@ -1127,12 +1134,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             (isinstance(mentions, list) and any(isinstance(m, dict) and m.get("is_you") is True for m in mentions))
             or (bool(self._app_id) and (f"<@!{self._app_id}>" in content or f"<@{self._app_id}>" in content))
         )
-        clean_text = self._strip_at_mention(content)
+        clean_text = self._strip_qq_noise(self._strip_at_mention(content))
         is_slash_cmd = mentioned and clean_text.startswith("/")
-        display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text)
+        display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text, group_id=group_openid)
         window_atts = self._extract_window_attachments(d.get("attachments"))
         att_summary = self._summarize_attachments(window_atts)
-        speaker_label = self.resolve_speaker_label(member)
+        speaker_label = self.resolve_speaker_label(member, group_id=group_openid)
 
         if not is_slash_cmd:
             self.group_window.record_message(
@@ -1187,12 +1194,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self.reply_limiter.note_inbound(msg_id)
         self._chat_type_map[group_openid] = "group"
         self._learn_nicks_from_event(d, author)
-        clean_text = self._strip_at_mention(content)
+        clean_text = self._strip_qq_noise(self._strip_at_mention(content))
         is_slash_cmd = clean_text.startswith("/")
-        display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text)
+        display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text, group_id=group_openid)
         window_atts = self._extract_window_attachments(d.get("attachments"))
         att_summary = self._summarize_attachments(window_atts)
-        speaker_label = self.resolve_speaker_label(member)
+        speaker_label = self.resolve_speaker_label(member, group_id=group_openid)
         if not is_slash_cmd:
             self.group_window.record_message(
                 group_openid,
@@ -1217,8 +1224,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.debug("[%s] Proactive judge skipped (%s) for group=%s", self._log_tag, decision.skipped_reason, group_openid)
             return
         logger.info(
-            "[%s] Proactive judge group=%s score=%d threshold=%d intent=%s reply=%s relevant_seqs=%s reason=%s",
-            self._log_tag, group_openid, decision.score, decision.threshold,
+            "[%s] Proactive judge group=%s to=%s score=%d threshold=%d intent=%s reply=%s relevant_seqs=%s reason=%s",
+            self._log_tag, group_openid, decision.addressed_to, decision.score, decision.threshold,
             decision.intent, decision.should_reply, decision.relevant_seqs, decision.reason,
         )
         if not decision.should_reply:
@@ -1307,27 +1314,46 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 if uid and nick:
                     self._auto_member_nicks[uid] = nick
 
-    def _format_mentions_in_text(self, text: str) -> str:
-        """Replace inline ``<@OPENID>`` mentions with ``@<nick>(<last6>)`` for readable context."""
+    def _format_mentions_in_text(self, text: str, *, group_id: Optional[str] = None) -> str:
+        """Replace inline ``<@OPENID>`` mentions with ``@<nick>[id:<last6>]`` for readable context."""
         if not text or "<@" not in text:
             return text
         def _repl(match: re.Match[str]) -> str:
             oid = match.group(1)
             if oid.lower() == "all":
                 return "@全体成员"
-            return f"@{self.resolve_speaker_label(oid)}"
+            nick, _, suffix = self._resolve_speaker_parts(oid, group_id=group_id)
+            return f"@{nick}[id:{suffix}]" if suffix else f"@{nick}"
         return re.sub(r"<@!?([A-Za-z0-9_-]{3,64})>", _repl, text)
 
-    def resolve_speaker_label(self, member_openid: str) -> str:
-        """Format group member as ``<nick>(<openid[-6:]>)`` (stable identity across nick changes)."""
+    def _resolve_speaker_parts(
+        self, member_openid: str, *, group_id: Optional[str] = None
+    ) -> tuple[str, Optional[str], str]:
+        """Return ``(nick, role, short_id)`` for a group member."""
         raw = str(member_openid or "").strip()
         if not raw:
-            return "群友"
+            return "群友", None, ""
         upper = raw.upper()
         suffix = upper[-6:]
         aliases = self.list_member_aliases()
         nick = aliases.get(upper) or aliases.get(suffix) or self._auto_member_nicks.get(upper) or "群友"
-        return f"{nick}({suffix})"
+        role: Optional[str] = None
+        if self.permissions.is_super_admin(raw):
+            role = "主人"
+        elif group_id and self.permissions.is_admin(raw, group_id):
+            role = "管理员"
+        return nick, role, suffix
+
+    def resolve_speaker_label(
+        self, member_openid: str, *, group_id: Optional[str] = None
+    ) -> str:
+        """Format group member as ``<nick> [身份:<role>, id:<last6>]`` or ``<nick> [id:<last6>]``."""
+        nick, role, suffix = self._resolve_speaker_parts(member_openid, group_id=group_id)
+        if not suffix:
+            return nick
+        if role:
+            return f"{nick} [身份:{role}, id:{suffix}]"
+        return f"{nick} [id:{suffix}]"
 
     def _mark_quote_msg_id(self, msg_id: str) -> None:
         if not msg_id:
@@ -1356,7 +1382,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         turn_intent: Optional[str] = None,
     ) -> None:
         group_openid = str(d.get("group_openid", ""))
-        speaker_label = self.resolve_speaker_label(member)
+        speaker_label = self.resolve_speaker_label(member, group_id=group_openid)
 
         # Cancel any stale pending parallel intent task for this group
         prev_pending = self._pending_intent_tasks.pop(group_openid, None)
@@ -1530,6 +1556,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 d, msg_id, final_text, ingest_attachments, timestamp,
                 chat_id=group_openid, qq_chat_type="group", user_id=member, chat_type="group",
                 extra_image_urls=extra_image_urls, extra_image_media_types=extra_image_types,
+                channel_prompt=None if is_slash_cmd else _QQ_GROUP_CHANNEL_PROMPT,
             )
         finally:
             self.proactive_judge.mark_idle(group_openid)
@@ -1587,6 +1614,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         chat_id: str, qq_chat_type: str, verbose: bool = False,
         extra_image_urls: Optional[list[str]] = None,
         extra_image_media_types: Optional[list[str]] = None,
+        channel_prompt: Optional[str] = None,
         **source_kwargs: Any) -> None:
         """Shared inbound tail: fold attachment transcripts/file info and quoted context
         into the text, drop empty events, remember the QQ chat kind and dispatch."""
@@ -1616,6 +1644,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             message_type=self._detect_message_type(image_urls, image_media_types), raw_message=d,
             message_id=msg_id, media_urls=image_urls, media_types=image_media_types,
             timestamp=self._parse_qq_timestamp(timestamp),
+            channel_prompt=channel_prompt,
         )
         await self.handle_message(event)
 
@@ -2548,6 +2577,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         text = content.strip()
         text = re.sub(r"^(?:<@!?[^>\s]+>|@\S+)[\s\u2005\u00a0]*", "", text)
         return text.strip()
+
+    @staticmethod
+    def _strip_qq_noise(content: str) -> str:
+        """Remove raw QQ sticker/face XML tags like ``<faceType=6,faceId="0",ext="...">``."""
+        if not content or "<faceType=" not in content:
+            return content
+        return _QQ_FACE_TAG_RE.sub("", content).strip()
 
     def _entry_matches(self, entries: list[str], target: str) -> bool:
         normalized_target = str(target).strip().lower()

@@ -156,22 +156,30 @@ class JudgeDecision:
     reply_hint: str = ""
     relevant_seqs: Optional[list[int]] = None
     intent: str = "chat"  # "chat" | "task"
+    addressed_to: str = "unclear"  # "bot" | "others" | "group" | "unclear"
     skipped_reason: str = ""
 
 
 _JUDGE_SYSTEM_PROMPT = """你是 QQ 群聊中机器人「{bot_names}」的发言直觉判断器。
-请像一个懂分寸、有礼貌、了解群聊氛围的真实群成员一样，结合上下文自主判断：现在是否轮到「{bot_names}」回应，或者她接话是否自然合适？
+消息格式为 `[HH:MM] 昵称 [身份:..., id:短ID]: 内容`（`id:...` 仅用于区分不同群友）。
 
-请严格只输出一个 JSON 对象，格式为：
-{{"score": 0到100之间的整数, "intent": "chat"或"task", "reason": "不超过20字的简短理由", "relevant_seqs": [相关未读消息的整数seq编号]}}
+请先结合前文判断最新消息**是在对谁说话**，再像一个懂分寸、有礼貌的真实群成员一样判断是否应该由「{bot_names}」回应。
+
+请严格只输出一个 JSON 对象，按以下字段顺序：
+{{"addressed_to": "bot"|"others"|"group"|"unclear", "reason": "不超过25字的简短判断，先说明谁在对谁说", "score": 0到100之间的整数, "intent": "chat"或"task", "relevant_seqs": [相关未读消息的整数seq编号]}}
 
 字段说明：
-- score（由你结合语境与社交常识自主把握）：
-  - 分数越高（如 70–100）：对话明显指向「{bot_names}」、需要她回应或承接，或由她发言非常自然得体；
-  - 分数居中（如 40–69）：可说可不说，视活跃度而定；
-  - 分数越低（如 0–39）：别人的对话或无需插嘴，保持安静更合适。
+- addressed_to（必须先判断对话对象）：
+  - "bot"：最新消息主要是对「{bot_names}」说的（包括直接点名、紧接「{bot_names}」刚说的话继续聊、省略主语对她提建议/要求，或接她的话开玩笑/起哄/夸奖/道谢）；
+  - "others"：明确是群友之间互相交流，对话对象是别的群友；
+  - "group"：面向群里所有人抛出话题、提问或感慨；
+  - "unclear"：对象不明确（如纯笑声、单字感叹等）。
+- score（结合 addressed_to 与语境打分）：
+  - addressed_to 为 "bot" 时，对方正在跟「{bot_names}」说话（即使是开玩笑或打趣），按正常社交礼貌都应自然回应（75–100）；
+  - addressed_to 为 "group" 时，视话题是否需要帮忙或自然接话而定（40–75）；
+  - addressed_to 为 "others" 或 "unclear" 时，别人的对话或无需插嘴，保持安静更合适（0–35）。
 - intent：
-  - "chat"：日常闲聊、打招呼、夸奖、感谢、吐槽、接梗、轻松互动；
+  - "chat"：日常闲聊、打招呼、夸奖、感谢、吐槽、开玩笑、接梗、轻松互动；
   - "task"：查数据、技术求助、游戏数值/配装查询、翻译、写代码、算题或需要严谨详答的任务。
 - relevant_seqs：
   - 只能从「最新未回复群消息」中带有 [#数字] 标记的条目里挑选，只选理解或回应当前话题真正需要的前文；若最新消息本身已完整，请输出空数组 []。
@@ -198,6 +206,13 @@ _INTENT_ONLY_SYSTEM_PROMPT = """请判断群友发给机器人「{bot_names}」�
 def _coerce_intent(raw: Any, *, default: str = "chat") -> str:
     val = str(raw or "").strip().lower()
     if val in ("chat", "task"):
+        return val
+    return default
+
+
+def _coerce_addressed_to(raw: Any, *, default: str = "unclear") -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("bot", "others", "group", "unclear"):
         return val
     return default
 
@@ -235,11 +250,11 @@ def _extract_json_dict(raw_text: str) -> Optional[dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def _parse_judge_json(raw_text: str) -> tuple[int, str, str, Optional[list[int]], str]:
-    """Extract ``(score, reason, reply_hint, relevant_seqs, intent)`` defensively from Judge LLM output."""
+def _parse_judge_json(raw_text: str) -> tuple[int, str, str, Optional[list[int]], str, str]:
+    """Extract ``(score, reason, reply_hint, relevant_seqs, intent, addressed_to)`` defensively."""
     text = (raw_text or "").strip()
     if not text:
-        return 0, "empty judge response", "", None, "chat"
+        return 0, "empty judge response", "", None, "chat", "unclear"
     data = _extract_json_dict(text)
     if data is None:
         m = re.search(r'"score"\s*:\s*(\d+)', text)
@@ -250,7 +265,9 @@ def _parse_judge_json(raw_text: str) -> tuple[int, str, str, Optional[list[int]]
             seqs = [int(x) for x in re.findall(r"\d+", m_seq.group(1))]
         m_int = re.search(r'"intent"\s*:\s*"(chat|task)"', text, re.I)
         intent = _coerce_intent(m_int.group(1) if m_int else None, default="chat")
-        return max(0, min(100, score)), "regex-parsed", "", seqs, intent
+        m_addr = re.search(r'"addressed_to"\s*:\s*"(bot|others|group|unclear)"', text, re.I)
+        addressed_to = _coerce_addressed_to(m_addr.group(1) if m_addr else None, default="unclear")
+        return max(0, min(100, score)), "regex-parsed", "", seqs, intent, addressed_to
     try:
         score = int(float(data.get("score", 0)))
     except (TypeError, ValueError):
@@ -260,7 +277,8 @@ def _parse_judge_json(raw_text: str) -> tuple[int, str, str, Optional[list[int]]
     hint = str(data.get("reply_hint", "")).strip()[:120]
     relevant_seqs = _coerce_seq_list(data.get("relevant_seqs"))
     intent = _coerce_intent(data.get("intent"), default="chat")
-    return score, reason, hint, relevant_seqs, intent
+    addressed_to = _coerce_addressed_to(data.get("addressed_to"), default="unclear")
+    return score, reason, hint, relevant_seqs, intent, addressed_to
 
 
 def _parse_filter_json(raw_text: str) -> tuple[Optional[str], Optional[list[int]]]:
@@ -450,7 +468,7 @@ class ProactiveJudge:
             if len(dq) >= self.config.max_proactive_per_minute:
                 return JudgeDecision(False, 0, threshold, "", skipped_reason="per_minute_cap")
 
-        score, reason, reply_hint, relevant_seqs, intent = await self._call_judge_llm(
+        score, reason, reply_hint, relevant_seqs, intent, addressed_to = await self._call_judge_llm(
             delivered_entries, undelivered_entries
         )
         should_reply = score >= threshold
@@ -466,6 +484,7 @@ class ProactiveJudge:
             reply_hint=reply_hint,
             relevant_seqs=relevant_seqs,
             intent=intent,
+            addressed_to=addressed_to,
         )
 
     def _build_judge_messages(
@@ -552,18 +571,18 @@ class ProactiveJudge:
         self,
         delivered_entries: list[WindowEntry],
         undelivered_entries: list[WindowEntry],
-    ) -> tuple[int, str, str, Optional[list[int]], str]:
+    ) -> tuple[int, str, str, Optional[list[int]], str, str]:
         try:
             content = await self._post_judge_chat(
                 self._build_judge_messages(delivered_entries, undelivered_entries),
                 max_tokens=512,
             )
             if content is None:
-                return 0, "missing_api_key", "", None, "chat"
+                return 0, "missing_api_key", "", None, "chat", "unclear"
             return _parse_judge_json(content)
         except Exception as exc:
             logger.warning("ProactiveJudge LLM request failed (%s): %s", self.config.judge_model.model, exc)
-            return 0, f"judge_error: {type(exc).__name__}", "", None, "chat"
+            return 0, f"judge_error: {type(exc).__name__}", "", None, "chat", "unclear"
 
     @staticmethod
     def _fallback_recent_seqs(

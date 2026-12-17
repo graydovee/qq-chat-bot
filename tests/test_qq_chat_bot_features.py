@@ -166,11 +166,14 @@ class TestProactiveJudge:
 
     def test_parse_judge_json(self):
         assert _parse_judge_json(
-            '{"score": 82, "intent": "task", "reason": "在问小诗", "reply_hint": "简短回答", "relevant_seqs": [2, 4]}'
-        ) == (82, "在问小诗", "简短回答", [2, 4], "task")
-        s, r, _, seqs, intent = _parse_judge_json('```json\n{"score": 45, "intent": "chat", "reason": "闲聊", "relevant_seqs": []}\n```')
-        assert s == 45 and r == "闲聊" and seqs == [] and intent == "chat"
+            '{"addressed_to": "bot", "reason": "在问小诗", "score": 82, "intent": "task", "reply_hint": "简短回答", "relevant_seqs": [2, 4]}'
+        ) == (82, "在问小诗", "简短回答", [2, 4], "task", "bot")
+        s, r, _, seqs, intent, addr = _parse_judge_json(
+            '```json\n{"addressed_to": "others", "reason": "闲聊", "score": 45, "intent": "chat", "relevant_seqs": []}\n```'
+        )
+        assert s == 45 and r == "闲聊" and seqs == [] and intent == "chat" and addr == "others"
         assert _parse_judge_json("garbage")[0] == 0
+        assert _parse_judge_json("garbage")[5] == "unclear"
 
     def test_disabled_or_heat_zero_makes_zero_llm_calls(self):
         called = False
@@ -426,7 +429,7 @@ class TestHumanize:
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         cfg = ProactiveConfig.from_dict({"enabled": True, "judge_model": {"api_key": "k"}})
         judge = ProactiveJudge(cfg, http_client=client)
-        assert asyncio.run(judge.classify_intent("Alice(A00001)", "晚上好呀")) == "chat"
+        assert asyncio.run(judge.classify_intent("Alice [id:A00001]", "晚上好呀")) == "chat"
         asyncio.run(client.aclose())
 
 

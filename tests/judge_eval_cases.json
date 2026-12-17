@@ -151,7 +151,19 @@
       "expect_reply_at_50": false,
       "messages": [
         {"role": "user", "sender_id": "AAA111", "sender_name": "Carol[C00003]", "content": "@Dave[D00004] 你这操作给我看笑了", "offset_s": 15},
-        {"role": "user", "sender_id": "D00004", "sender_name": "Dave[D00004]", "content": "[附件×1]", "offset_s": 4}
+        {"role": "user", "sender_id": "D00004", "sender_name": "Dave [id:D00004]", "content": "[图片: 熊猫头搞笑表情包]", "offset_s": 4}
+      ]
+    },
+    {
+      "id": "S15",
+      "title": "紧接小诗关于称呼的回复起哄开玩笑（12-17 线上回归）",
+      "category": "连续对话",
+      "expect_reply_at_50": true,
+      "note": "小诗刚说完以后叫他 Bob，群友紧接着回「叫他老王」明显是对小诗说的，应判定 addressed_to=bot 并自然回应",
+      "messages": [
+        {"role": "user", "sender_id": "000001", "sender_name": "Owner [身份:主人, id:000001]", "content": "你别把id当称呼了", "offset_s": 25, "delivered": true},
+        {"role": "bot", "sender_id": "bot", "sender_name": "小诗", "content": "知道啦主人，刚才顺口念了后缀，以后直接叫他「Bob」~", "offset_s": 15, "delivered": true},
+        {"role": "user", "sender_id": "C00003", "sender_name": "Carol [id:C00003]", "content": "叫他老王", "offset_s": 3}
       ]
     }
   ]
