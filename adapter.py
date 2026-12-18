@@ -278,6 +278,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             skills_dir=get_hermes_home() / "skills",
             state_path=get_hermes_home() / "qq_chat_bot_permissions.json",
             sessions_json_path=get_hermes_home() / "sessions" / "sessions.json",
+            agy_bridge_cmd=perm_raw.get("agy_bridge_cmd", "/home/ubuntu/.local/bin/qq-agy-exec"),
+            agy_sandbox_workdir=Path(str(perm_raw.get("agy_sandbox_workdir") or "/var/tmp/qq-agy-sandbox/workspace")),
         )
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -1629,7 +1631,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             else:
                 final_text = current_line
 
-        self.permissions.bind_group_turn(group_openid, member)
+        self.permissions.bind_group_turn(group_openid, member, overwrite_speaker=False)
         self.proactive_judge.mark_busy(group_openid)
         try:
             await self._ingest(

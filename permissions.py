@@ -35,10 +35,49 @@ logger = logging.getLogger(__name__)
 VALID_MODES = ("sandbox", "strict-sandbox", "none", "host")
 
 TERMINAL_TOOLS = frozenset({"terminal"})
-SANDBOX_BLOCKED_TOOLS = frozenset({"execute_code", "process_manage"})
+SANDBOX_BLOCKED_TOOLS = frozenset({
+    "execute_code",
+    "process_manage",
+    "cronjob_manage",
+    "skill_manage",
+    "session_search",
+    "manage_connections",
+    "computer_use",
+    "browser_cdp",
+    "browser_exec",
+    "browser_vault",
+    "browser_dialog",
+    "qq_send_group_message",
+    "read_terminal",
+    "close_terminal",
+})
 READ_FILE_TOOLS = frozenset({"read_file", "search_files"})
 WRITE_FILE_TOOLS = frozenset({"write_file", "patch"})
 CONTROLLED_TOOLS = TERMINAL_TOOLS | SANDBOX_BLOCKED_TOOLS | READ_FILE_TOOLS | WRITE_FILE_TOOLS
+
+_AGY_BIN_NAMES = frozenset({
+    "agy",
+    "agy-run",
+    "/home/ubuntu/.local/bin/agy",
+    "/home/ubuntu/.local/bin/agy-run",
+})
+_AGY_ALLOWED_VALUE_FLAGS = frozenset({
+    "-p", "--print", "--prompt",
+    "--mode",
+    "--print-timeout",
+    "--output-format",
+    "--model",
+    "--effort",
+})
+_AGY_ALLOWED_BOOL_FLAGS = frozenset({
+    "--dangerously-skip-permissions",
+    "--no-server",
+    "--disable-slash-commands",
+})
+_AGY_ALLOWED_MODES = frozenset({"plan", "accept-edits", "auto"})
+_AGY_ALLOWED_FORMATS = frozenset({"text", "json"})
+_AGY_ALLOWED_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+_SHELL_UNQUOTED_OPS = frozenset({";", "&", "&&", "|", "||", "<", ">", ">>", "2>", "(", ")", "\n"})
 
 _MENTION_RE = re.compile(r"^<@!?([A-Za-z0-9_-]{6,64})>$")
 _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
@@ -81,6 +120,8 @@ class PermissionManager:
         docker_cmd: Optional[list[str]] = None,
         state_path: Optional[Path] = None,
         sessions_json_path: Optional[Path] = None,
+        agy_bridge_cmd: Optional[str] = "/home/ubuntu/.local/bin/qq-agy-exec",
+        agy_sandbox_workdir: Optional[Path] = None,
     ) -> None:
         self.super_admins: frozenset[str] = frozenset(
             str(x).strip().upper() for x in (super_admins or []) if str(x).strip()
@@ -92,6 +133,8 @@ class PermissionManager:
         self.docker_cmd = list(docker_cmd) if docker_cmd else self._detect_docker_cmd()
         self.state_path = state_path
         self.sessions_json_path = sessions_json_path
+        self.agy_bridge_cmd = str(agy_bridge_cmd or "").strip() or None
+        self.agy_sandbox_workdir = Path(agy_sandbox_workdir or "/var/tmp/qq-agy-sandbox/workspace")
 
         self._lock = threading.RLock()
         self._default_mode_override: Optional[str] = None
@@ -99,7 +142,8 @@ class PermissionManager:
         self._groups: dict[str, GroupPermConfig] = {}
 
         # Active turn/session tracking for pre_tool_call & subagent_start
-        self._session_context: dict[str, tuple[str, str]] = {}  # session_id -> (group_id, member_openid)
+        # session_id -> (group_id, member_openid, pinned)
+        self._session_context: dict[str, tuple[str, str, bool]] = {}
         self._active_group_speaker: dict[str, str] = {}         # group_id -> member_openid
 
         if self.state_path is not None:
@@ -238,14 +282,21 @@ class PermissionManager:
     # ── Session & subagent context binding ──
 
     def bind_group_turn(
-        self, group_id: str, user_id: str, *, session_id: Optional[str] = None
+        self,
+        group_id: str,
+        user_id: str,
+        *,
+        session_id: Optional[str] = None,
+        overwrite_speaker: bool = True,
     ) -> None:
         if not group_id:
             return
+        uid = str(user_id or "")
         with self._lock:
-            self._active_group_speaker[group_id] = str(user_id or "")
+            if overwrite_speaker or group_id not in self._active_group_speaker:
+                self._active_group_speaker[group_id] = uid
             if session_id:
-                self._session_context[str(session_id)] = (group_id, str(user_id or ""))
+                self._session_context[str(session_id)] = (group_id, uid, False)
                 if len(self._session_context) > 1024:
                     self._session_context.pop(next(iter(self._session_context)))
 
@@ -254,8 +305,11 @@ class PermissionManager:
             return
         ctx = self.resolve_session_context(parent_session_id)
         if ctx is not None:
+            gid, uid = ctx
             with self._lock:
-                self._session_context[str(child_session_id)] = ctx
+                # Pin the speaker snapshot at spawn time so a subsequent admin message in the
+                # same group cannot escalate an in-flight ordinary member's subagent.
+                self._session_context[str(child_session_id)] = (gid, uid, True)
 
     def _lookup_group_from_sessions_json(self, session_id: str) -> Optional[str]:
         if not session_id or not self.sessions_json_path or not self.sessions_json_path.exists():
@@ -284,14 +338,16 @@ class PermissionManager:
         with self._lock:
             ctx = self._session_context.get(str(session_id))
             if ctx is not None:
-                gid, cached_uid = ctx
+                gid, cached_uid, pinned = ctx
+                if pinned:
+                    return (gid, cached_uid)
                 live_uid = self._active_group_speaker.get(gid)
                 return (gid, live_uid if live_uid is not None else cached_uid)
         gid = self._lookup_group_from_sessions_json(str(session_id))
         if gid:
             with self._lock:
                 uid = self._active_group_speaker.get(gid, "")
-                self._session_context[str(session_id)] = (gid, uid)
+                self._session_context[str(session_id)] = (gid, uid, False)
                 return (gid, uid)
         return None
 
@@ -312,6 +368,137 @@ class PermissionManager:
             f"{prefix} exec -i -w /workspace "
             f"{shlex.quote(self.sandbox_container)} bash -lc {shlex.quote(orig_command)}"
         )
+
+    @staticmethod
+    def _has_unsafe_shell_syntax(cmd: str) -> bool:
+        """Detect unquoted shell operators or command substitution outside single quotes."""
+        in_single = False
+        in_double = False
+        escaped = False
+        n = len(cmd)
+        for i, ch in enumerate(cmd):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and not in_single:
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                continue
+            if ch == '"' and not in_single:
+                in_double = not in_double
+                continue
+            if not in_single:
+                if ch == "`":
+                    return True
+                if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                    return True
+            if not in_single and not in_double:
+                if ch in ";|&<>()\n":
+                    return True
+        return in_single or in_double
+
+    @classmethod
+    def _validate_agy_argv(cls, args: list[str]) -> Optional[str]:
+        """Return None if *args* are safe for sandboxed ``agy -p``, else a rejection reason."""
+        has_prompt = False
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            flag = tok
+            inline_val: Optional[str] = None
+            if tok.startswith("-") and "=" in tok:
+                flag, inline_val = tok.split("=", 1)
+
+            if flag in _AGY_ALLOWED_BOOL_FLAGS:
+                if inline_val is not None:
+                    return f"不允许的旗标赋值 `{tok}`"
+                i += 1
+                continue
+
+            if flag in _AGY_ALLOWED_VALUE_FLAGS:
+                if inline_val is not None:
+                    val = inline_val
+                    i += 1
+                else:
+                    if i + 1 >= len(args):
+                        return f"缺少参数值 `{flag}`"
+                    val = args[i + 1]
+                    i += 2
+                if flag in ("-p", "--print", "--prompt"):
+                    if not val.strip():
+                        return "prompt 不能为空"
+                    has_prompt = True
+                elif flag == "--mode" and val not in _AGY_ALLOWED_MODES:
+                    return f"不允许的 --mode: {val!r}"
+                elif flag == "--output-format" and val not in _AGY_ALLOWED_FORMATS:
+                    return f"不允许的 --output-format: {val!r}"
+                elif flag == "--effort" and val not in _AGY_ALLOWED_EFFORTS:
+                    return f"不允许的 --effort: {val!r}"
+                elif flag == "--print-timeout" and not re.fullmatch(r"\d+[sm]?", val.strip().lower()):
+                    return f"无效的 --print-timeout: {val!r}"
+                elif flag == "--model" and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,80}", val):
+                    return f"无效的 --model: {val!r}"
+                continue
+
+            return f"不允许的子命令或参数 `{tok}`"
+
+        if not has_prompt:
+            return "普通群友仅允许使用 `agy-run -p <任务>` 非交互查询模式"
+        return None
+
+    def _try_rewrite_agy_command(
+        self, orig_cmd: str, tool_args: dict[str, Any]
+    ) -> Optional[dict[str, Any]]:
+        """Route validated single-command ``agy-run -p`` / ``agy -p`` calls through the
+        dedicated ``qq-agy-sandbox`` bridge; block unsafe agy invocations."""
+        if not self.agy_bridge_cmd:
+            return None
+        stripped = orig_cmd.strip()
+        if not stripped:
+            return None
+
+        # Check if command starts with an agy binary name (before rejecting shell metachars)
+        first_word = stripped.split(None, 1)[0].strip("'\"")
+        if first_word not in _AGY_BIN_NAMES:
+            return None
+
+        if self._has_unsafe_shell_syntax(stripped):
+            return {
+                "action": "block",
+                "message": (
+                    "沙箱隔离限制：调用 `agy-run` 时禁止包含 shell 拼接、管道、重定向或命令替换（如 ; && | $() ``）。"
+                    "请直接执行单条 `agy-run -p \"...\"` 命令。"
+                ),
+            }
+
+        try:
+            argv = shlex.split(stripped, posix=True)
+        except ValueError:
+            return {
+                "action": "block",
+                "message": "沙箱隔离限制：`agy-run` 命令引号格式无效，已拦截。",
+            }
+        if not argv or argv[0] not in _AGY_BIN_NAMES:
+            return None
+
+        err = self._validate_agy_argv(argv[1:])
+        if err is not None:
+            return {
+                "action": "block",
+                "message": f"沙箱隔离限制：普通群友仅允许非交互 `agy-run -p` 查询（拒绝原因：{err}）。",
+            }
+
+        try:
+            self.agy_sandbox_workdir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+        modified = dict(tool_args)
+        modified["command"] = shlex.join([self.agy_bridge_cmd, *argv[1:]])
+        modified["workdir"] = str(self.agy_sandbox_workdir)
+        return {"action": "modify", "args": modified}
 
     def evaluate_tool_call(
         self,
@@ -357,6 +544,9 @@ class PermissionManager:
             orig_cmd = str(tool_args.get("command") or "")
             if not orig_cmd.strip():
                 return None
+            agy_directive = self._try_rewrite_agy_command(orig_cmd, tool_args)
+            if agy_directive is not None:
+                return agy_directive
             # Ensure workspace exists on host
             try:
                 self.sandbox_workdir.mkdir(parents=True, exist_ok=True)
