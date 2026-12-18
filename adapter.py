@@ -1134,9 +1134,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             (isinstance(mentions, list) and any(isinstance(m, dict) and m.get("is_you") is True for m in mentions))
             or (bool(self._app_id) and (f"<@!{self._app_id}>" in content or f"<@{self._app_id}>" in content))
         )
-        clean_text = self._strip_qq_noise(self._strip_at_mention(content))
+        clean_text = self._strip_qq_noise(
+            self._strip_bot_mentions(content, mentions) if mentioned else content.strip()
+        )
         is_slash_cmd = mentioned and clean_text.startswith("/")
-        display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text, group_id=group_openid)
+        display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text, group_id=group_openid, mentions=mentions)
         window_atts = self._extract_window_attachments(d.get("attachments"))
         att_summary = self._summarize_attachments(window_atts)
         speaker_label = self.resolve_speaker_label(member, group_id=group_openid)
@@ -1194,9 +1196,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self.reply_limiter.note_inbound(msg_id)
         self._chat_type_map[group_openid] = "group"
         self._learn_nicks_from_event(d, author)
-        clean_text = self._strip_qq_noise(self._strip_at_mention(content))
+        mentions = d.get("mentions") or []
+        clean_text = self._strip_qq_noise(
+            self._strip_bot_mentions(content, mentions, fallback_strip_leading=True)
+        )
         is_slash_cmd = clean_text.startswith("/")
-        display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text, group_id=group_openid)
+        display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text, group_id=group_openid, mentions=mentions)
         window_atts = self._extract_window_attachments(d.get("attachments"))
         att_summary = self._summarize_attachments(window_atts)
         speaker_label = self.resolve_speaker_label(member, group_id=group_openid)
@@ -1314,14 +1319,89 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 if uid and nick:
                     self._auto_member_nicks[uid] = nick
 
-    def _format_mentions_in_text(self, text: str, *, group_id: Optional[str] = None) -> str:
-        """Replace inline ``<@OPENID>`` mentions with ``@<nick>[id:<last6>]`` for readable context."""
+    def _collect_bot_mention_identities(self, mentions: Any = None) -> tuple[set[str], list[str]]:
+        """Collect known bot openid/app_id strings and display names for mention matching."""
+        bot_ids: set[str] = set()
+        if self._app_id:
+            bot_ids.add(str(self._app_id).strip().lower())
+        bot_names: list[str] = list(getattr(self.proactive_judge.config, "bot_names", None) or ["小诗"])
+        if isinstance(mentions, list):
+            for m in mentions:
+                if not isinstance(m, dict) or m.get("is_you") is not True:
+                    continue
+                for k in ("id", "member_openid", "user_openid", "bot_openid"):
+                    val = str(m.get(k) or "").strip()
+                    if val:
+                        bot_ids.add(val.lower())
+                for k in ("member_nickname", "nick", "username"):
+                    nm = str(m.get(k) or "").strip()
+                    if nm and nm not in bot_names:
+                        bot_names.append(nm)
+        bot_names = sorted({n for n in bot_names if n}, key=len, reverse=True)
+        return bot_ids, bot_names
+
+    def _strip_bot_mentions(
+        self,
+        content: str,
+        mentions: Any = None,
+        *,
+        fallback_strip_leading: bool = False,
+    ) -> str:
+        """Strip ONLY leading mentions targeting this bot, preserving ``@other_member`` mentions."""
+        text = (content or "").strip()
+        if not text:
+            return ""
+        bot_ids, bot_names = self._collect_bot_mention_identities(mentions)
+        original = text
+
+        # Strip one or more leading bot mentions (<@!BOT_ID>, <@BOT_ID>, or @<bot_name>).
+        while text:
+            m_tag = re.match(r"^<@!?([^>\s]+)>[\s\u2005\u00a0]*", text)
+            if m_tag and m_tag.group(1).strip().lower() in bot_ids:
+                text = text[m_tag.end():].strip()
+                continue
+            matched_name = False
+            for name in bot_names:
+                m_name = re.match(
+                    rf"^@{re.escape(name)}(?=[\s\u2005\u00a0,，。！？!?：:]|$)[\s\u2005\u00a0]*",
+                    text,
+                    re.IGNORECASE,
+                )
+                if m_name:
+                    text = text[m_name.end():].strip()
+                    matched_name = True
+                    break
+            if matched_name:
+                continue
+            break
+
+        if fallback_strip_leading and text == original:
+            other_ids = {
+                str(m.get(k) or "").strip().lower()
+                for m in (mentions if isinstance(mentions, list) else [])
+                if isinstance(m, dict) and m.get("is_you") is not True
+                for k in ("id", "member_openid", "user_openid")
+                if m.get(k)
+            }
+            m_tag = re.match(r"^<@!?([^>\s]+)>[\s\u2005\u00a0]*", text)
+            if m_tag and m_tag.group(1).strip().lower() not in other_ids:
+                text = text[m_tag.end():].strip()
+        return text
+
+    def _format_mentions_in_text(
+        self, text: str, *, group_id: Optional[str] = None, mentions: Any = None
+    ) -> str:
+        """Replace inline ``<@OPENID>`` mentions with ``@<nick>[id:<last6>]`` (or ``@小诗`` for bot)."""
         if not text or "<@" not in text:
             return text
+        bot_ids, bot_names = self._collect_bot_mention_identities(mentions)
+        primary_bot_name = (getattr(self.proactive_judge.config, "bot_names", None) or bot_names or ["小诗"])[0]
         def _repl(match: re.Match[str]) -> str:
             oid = match.group(1)
             if oid.lower() == "all":
                 return "@全体成员"
+            if oid.lower() in bot_ids:
+                return f"@{primary_bot_name}"
             nick, _, suffix = self._resolve_speaker_parts(oid, group_id=group_id)
             return f"@{nick}[id:{suffix}]" if suffix else f"@{nick}"
         return re.sub(r"<@!?([A-Za-z0-9_-]{3,64})>", _repl, text)
