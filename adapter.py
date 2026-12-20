@@ -1132,10 +1132,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._chat_type_map[group_openid] = "group"
         self._learn_nicks_from_event(d, author)
         mentions = d.get("mentions") or []
-        mentioned = (
-            (isinstance(mentions, list) and any(isinstance(m, dict) and m.get("is_you") is True for m in mentions))
-            or (bool(self._app_id) and (f"<@!{self._app_id}>" in content or f"<@{self._app_id}>" in content))
-        )
+        mentioned = self._is_direct_bot_mention(d, content, mentions)
         clean_text = self._strip_qq_noise(
             self._strip_bot_mentions(content, mentions) if mentioned else content.strip()
         )
@@ -1199,6 +1196,48 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._chat_type_map[group_openid] = "group"
         self._learn_nicks_from_event(d, author)
         mentions = d.get("mentions") or []
+        # QQ may deliver @全体成员 via GROUP_AT_MESSAGE_CREATE; unless the bot itself
+        # is also explicitly mentioned, route it through Judge instead of direct reply.
+        everyone_only = self._has_everyone_mention(d, content, mentions) and not self._has_explicit_bot_mention_in_content(content, mentions)
+        if everyone_only:
+            clean_text = self._strip_qq_noise(content.strip())
+            display_text = self._format_mentions_in_text(clean_text, group_id=group_openid, mentions=mentions)
+            window_atts = self._extract_window_attachments(d.get("attachments"))
+            att_summary = self._summarize_attachments(window_atts)
+            speaker_label = self.resolve_speaker_label(member, group_id=group_openid)
+            self.group_window.record_message(
+                group_openid,
+                member,
+                display_text,
+                msg_id=msg_id,
+                role="user",
+                attachments_summary=att_summary,
+                sender_name=speaker_label,
+                attachments=window_atts,
+            )
+            if self._has_image_attachments(window_atts):
+                self._schedule_group_image_preprocess(group_openid, msg_id, window_atts)
+            self._latest_group_event[group_openid] = {
+                "d": d,
+                "msg_id": msg_id,
+                "content": display_text,
+                "member": member,
+                "timestamp": timestamp,
+            }
+            logger.info(
+                "[%s] Routing @everyone message to Judge instead of direct reply: group=%s msg_id=%s",
+                self._log_tag, group_openid, msg_id,
+            )
+            if (
+                self.proactive_judge.effective_enabled(group_openid)
+                and self.proactive_judge.effective_heat(group_openid) > 0
+            ):
+                self.proactive_judge.schedule_debounced(
+                    group_openid,
+                    lambda gid=group_openid: self._run_proactive_judge(gid),
+                )
+            return
+
         clean_text = self._strip_qq_noise(
             self._strip_bot_mentions(content, mentions, fallback_strip_leading=True)
         )
@@ -1321,6 +1360,63 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 if uid and nick:
                     self._auto_member_nicks[uid] = nick
 
+    @staticmethod
+    def _is_everyone_mention_entry(m: Any) -> bool:
+        """True if a ``mentions`` dict represents ``@全体成员`` / ``@everyone``."""
+        if not isinstance(m, dict):
+            return False
+        if m.get("is_everyone") is True or m.get("mention_everyone") is True:
+            return True
+        for k in ("id", "member_openid", "user_openid", "bot_openid"):
+            if str(m.get(k) or "").strip().lower() in ("all", "everyone"):
+                return True
+        for k in ("username", "nick", "member_nickname"):
+            if str(m.get(k) or "").strip().lower() in ("全体成员", "everyone", "all"):
+                return True
+        return False
+
+    @classmethod
+    def _has_everyone_mention(cls, d: dict[str, Any], content: str, mentions: Any = None) -> bool:
+        """True if this message contains ``@全体成员`` / ``<@all>`` / ``mention_everyone``."""
+        if isinstance(d, dict) and (d.get("mention_everyone") is True or d.get("is_everyone") is True):
+            return True
+        if isinstance(mentions, list) and any(cls._is_everyone_mention_entry(m) for m in mentions):
+            return True
+        if content:
+            if re.search(r"<@!?(?:all|everyone)>", content, re.IGNORECASE):
+                return True
+            if "@全体成员" in content:
+                return True
+        return False
+
+    def _has_explicit_bot_mention_in_content(self, content: str, mentions: Any = None) -> bool:
+        """True if *content* explicitly contains ``<@!BOT_ID>`` / ``<@BOT_ID>`` or ``@<bot_name>``."""
+        if not content:
+            return False
+        bot_ids, bot_names = self._collect_bot_mention_identities(mentions)
+        for m in re.finditer(r"<@!?([^>\s]+)>", content):
+            if m.group(1).strip().lower() in bot_ids:
+                return True
+        for name in bot_names:
+            if re.search(
+                rf"(?:^|[\s\u2005\u00a0])@{re.escape(name)}(?=[\s\u2005\u00a0,，。！？!?：:]|$)",
+                content,
+                re.IGNORECASE,
+            ):
+                return True
+        return False
+
+    def _is_direct_bot_mention(self, d: dict[str, Any], content: str, mentions: Any = None) -> bool:
+        """True only when the bot itself is directly @-mentioned (NOT bare ``@全体成员``)."""
+        if self._has_everyone_mention(d, content, mentions):
+            return self._has_explicit_bot_mention_in_content(content, mentions)
+        if isinstance(mentions, list) and any(
+            isinstance(m, dict) and m.get("is_you") is True and not self._is_everyone_mention_entry(m)
+            for m in mentions
+        ):
+            return True
+        return bool(self._app_id) and (f"<@!{self._app_id}>" in content or f"<@{self._app_id}>" in content)
+
     def _collect_bot_mention_identities(self, mentions: Any = None) -> tuple[set[str], list[str]]:
         """Collect known bot openid/app_id strings and display names for mention matching."""
         bot_ids: set[str] = set()
@@ -1329,11 +1425,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         bot_names: list[str] = list(getattr(self.proactive_judge.config, "bot_names", None) or ["小诗"])
         if isinstance(mentions, list):
             for m in mentions:
-                if not isinstance(m, dict) or m.get("is_you") is not True:
+                if not isinstance(m, dict) or m.get("is_you") is not True or self._is_everyone_mention_entry(m):
                     continue
                 for k in ("id", "member_openid", "user_openid", "bot_openid"):
                     val = str(m.get(k) or "").strip()
-                    if val:
+                    if val and val.lower() not in ("all", "everyone"):
                         bot_ids.add(val.lower())
                 for k in ("member_nickname", "nick", "username"):
                     nm = str(m.get(k) or "").strip()
