@@ -85,7 +85,7 @@ class ProactiveConfig:
     heat: int = 30
     smart_context_filter: bool = True
     bot_names: list[str] = field(default_factory=lambda: ["小诗"])
-    debounce_seconds: float = 2.0
+    debounce_seconds: float = 10.0
     cooldown_seconds: float = 0.0
     max_proactive_per_minute: int = 6
     passive_reply_limit: int = 5
@@ -135,7 +135,7 @@ class ProactiveConfig:
             heat=max(0, min(100, int(raw.get("heat", 30)))),
             smart_context_filter=bool(raw.get("smart_context_filter", True)),
             bot_names=bot_names,
-            debounce_seconds=max(0.0, float(raw.get("debounce_seconds", 2.0))),
+            debounce_seconds=max(0.0, float(raw.get("debounce_seconds", 10.0))),
             cooldown_seconds=max(0.0, float(raw.get("cooldown_seconds", 0.0))),
             max_proactive_per_minute=max(1, int(raw.get("max_proactive_per_minute", 6))),
             passive_reply_limit=max(1, int(raw.get("passive_reply_limit", 5))),
@@ -311,7 +311,8 @@ class ProactiveJudge:
         self.runtime_state_path = runtime_state_path
         self._http_client = http_client
         self._lock = threading.RLock()
-        self._busy_groups: set[str] = set()
+        self._busy_until: dict[str, float] = {}
+        self._pending_recheck_groups: set[str] = set()
         self._last_proactive_ts: dict[str, float] = {}
         self._recent_proactive_ts: dict[str, deque[float]] = {}
         self._debounce_tasks: dict[str, asyncio.Task] = {}
@@ -389,17 +390,36 @@ class ProactiveJudge:
             self._save_runtime_state_locked()
         return clamped
 
-    def mark_busy(self, group_id: str) -> None:
+    def mark_busy(self, group_id: str, *, ttl_seconds: float = 180.0, now: Optional[float] = None) -> None:
+        """Mark *group_id* as busy until ``mark_idle`` is called (or *ttl_seconds* elapses)."""
+        if not group_id:
+            return
+        ts = time.time() if now is None else float(now)
         with self._lock:
-            self._busy_groups.add(group_id)
+            self._busy_until[group_id] = ts + max(5.0, float(ttl_seconds))
 
     def mark_idle(self, group_id: str) -> None:
         with self._lock:
-            self._busy_groups.discard(group_id)
+            self._busy_until.pop(group_id, None)
 
-    def is_busy(self, group_id: str) -> bool:
+    def is_busy(self, group_id: str, *, now: Optional[float] = None) -> bool:
+        ts = time.time() if now is None else float(now)
         with self._lock:
-            return group_id in self._busy_groups
+            exp = self._busy_until.get(group_id)
+            if exp is None:
+                return False
+            if ts >= exp:
+                self._busy_until.pop(group_id, None)
+                return False
+            return True
+
+    def consume_pending_recheck(self, group_id: str) -> bool:
+        """Return True (once) if Judge was skipped due to ``group_busy`` while a turn was running."""
+        with self._lock:
+            if group_id in self._pending_recheck_groups:
+                self._pending_recheck_groups.discard(group_id)
+                return True
+            return False
 
     def cancel_debounce(self, group_id: str) -> None:
         task = self._debounce_tasks.pop(group_id, None)
@@ -452,7 +472,9 @@ class ProactiveJudge:
             return JudgeDecision(False, 0, threshold, "", skipped_reason="heat_zero")
         if not undelivered_entries:
             return JudgeDecision(False, 0, threshold, "", skipped_reason="no_new_messages")
-        if self.is_busy(group_id):
+        if self.is_busy(group_id, now=ts):
+            with self._lock:
+                self._pending_recheck_groups.add(group_id)
             return JudgeDecision(False, 0, threshold, "", skipped_reason="group_busy")
 
         with self._lock:

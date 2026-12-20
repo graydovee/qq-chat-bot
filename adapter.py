@@ -1728,6 +1728,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 final_text = current_line
 
         self.permissions.bind_group_turn(group_openid, member, overwrite_speaker=False)
+        # Keep group marked busy until send() actually delivers the main model's reply
+        # (Hermes handle_message() returns immediately after enqueueing).
         self.proactive_judge.mark_busy(group_openid)
         try:
             await self._ingest(
@@ -1736,8 +1738,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 extra_image_urls=extra_image_urls, extra_image_media_types=extra_image_types,
                 channel_prompt=None if is_slash_cmd else _QQ_GROUP_CHANNEL_PROMPT,
             )
-        finally:
+        except Exception:
             self.proactive_judge.mark_idle(group_openid)
+            raise
 
     async def _handle_guild_message(self, d, msg_id, content, author, timestamp) -> None:
         channel_id = str(d.get("channel_id", ""))
@@ -2360,6 +2363,32 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return intent
         return self._active_group_intent.get(group_id, "task")
 
+    @staticmethod
+    def _is_progress_status_text(content: str) -> bool:
+        """True for intermediate Hermes progress pings like ``⏳ Working — 3 min...``."""
+        s = (content or "").lstrip()
+        return s.startswith("⏳")
+
+    def _on_group_reply_delivered(self, group_id: str, content: str) -> None:
+        """Record bot reply, clear busy lock, and re-schedule Judge if messages arrived while busy."""
+        if self._is_progress_status_text(content):
+            # Still working — refresh busy TTL without unlocking or polluting chat window.
+            self.proactive_judge.mark_busy(group_id)
+            return
+        self.group_window.record_message(
+            group_id, self._app_id or "bot", content[:400], role="bot"
+        )
+        self.proactive_judge.mark_idle(group_id)
+        if (
+            self.proactive_judge.consume_pending_recheck(group_id)
+            and self.proactive_judge.effective_enabled(group_id)
+            and self.proactive_judge.effective_heat(group_id) > 0
+        ):
+            self.proactive_judge.schedule_debounced(
+                group_id,
+                lambda gid=group_id: self._run_proactive_judge(gid),
+            )
+
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
@@ -2374,7 +2403,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         is_group = self._guess_chat_type(chat_id) == "group"
         formatted = self.format_message(content)
 
-        if is_group:
+        if is_group and not self._is_progress_status_text(content):
             intent = await self._resolve_pending_group_intent(chat_id)
             if (
                 self.humanize_cfg.enabled
@@ -2399,10 +2428,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                                 await asyncio.sleep(delay)
                         last_res = await self._send_chunk(chat_id, bubble, reply_to)
                         if not last_res.success:
+                            self.proactive_judge.mark_idle(chat_id)
                             return last_res
-                    self.group_window.record_message(
-                        chat_id, self._app_id or "bot", content[:400], role="bot"
-                    )
+                    self._on_group_reply_delivered(chat_id, content)
                     return last_res
 
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
@@ -2415,10 +2443,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return result
 
         result = await send_chunks(chunks, _send_one)
-        if result.success and is_group:
-            self.group_window.record_message(
-                chat_id, self._app_id or "bot", content[:400], role="bot"
-            )
+        if is_group:
+            if result.success:
+                self._on_group_reply_delivered(chat_id, content)
+            elif not self._is_progress_status_text(content):
+                self.proactive_judge.mark_idle(chat_id)
         return result
 
     async def send_proactive_group(

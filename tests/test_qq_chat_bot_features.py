@@ -616,7 +616,31 @@ class TestImageDescriberAndGroupMedia:
         default_cfg = ProactiveConfig.from_dict({})
         assert default_cfg.pass_images_to_main is True
         assert default_cfg.max_context_images == 4
+        assert default_cfg.debounce_seconds == 10.0
 
-        disabled_cfg = ProactiveConfig.from_dict({"pass_images_to_main": False, "max_context_images": 2})
+        disabled_cfg = ProactiveConfig.from_dict({"pass_images_to_main": False, "max_context_images": 2, "debounce_seconds": 5})
         assert disabled_cfg.pass_images_to_main is False
         assert disabled_cfg.max_context_images == 2
+        assert disabled_cfg.debounce_seconds == 5.0
+
+    def test_busy_lock_ttl_and_pending_recheck(self):
+        cfg = ProactiveConfig(enabled=True, heat=50)
+        judge = ProactiveJudge(cfg)
+        store = GroupWindowStore()
+        store.record_message("g1", "u1", "在吗", msg_id="m1", ts=1000.0)
+        deliv, undeliv = store.get_judge_view("g1", now=1001.0)
+
+        judge.mark_busy("g1", ttl_seconds=60.0, now=1000.0)
+        assert judge.is_busy("g1", now=1020.0) is True
+        dec = asyncio.run(judge.evaluate("g1", deliv, undeliv, now=1020.0))
+        assert dec.should_reply is False and dec.skipped_reason == "group_busy"
+        assert judge.consume_pending_recheck("g1") is True
+        assert judge.consume_pending_recheck("g1") is False
+
+        # Auto-expires after TTL to prevent deadlocks
+        assert judge.is_busy("g1", now=1061.0) is False
+
+        # Manual mark_idle clears immediately
+        judge.mark_busy("g1", ttl_seconds=60.0, now=2000.0)
+        judge.mark_idle("g1")
+        assert judge.is_busy("g1", now=2001.0) is False
