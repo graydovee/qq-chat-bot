@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import threading
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from pydantic import Field
@@ -26,24 +27,42 @@ try:
         ToolCall,
         ToolParams,
         gateway as sdk_gateway,
+        middleware as sdk_middleware,
         subagent as sdk_subagent,
         tool as sdk_tool,
         turn as sdk_turn,
     )
     from hermes_sdk.actions import ModifyArgs, ToolBlock
+    from hermes_sdk.middleware import (
+        EffortEdit,
+        MiddlewareContext,
+        ModelRequest,
+        ReplaceRequest,
+    )
+    from hermes_sdk.projection import thaw as sdk_thaw
 
     HERMES_SDK_AVAILABLE = True
 except ImportError:  # Local Windows dev/test environment without hermes_sdk installed
     HERMES_SDK_AVAILABLE = False
     CommandContext = Any  # type: ignore[assignment,misc]
     HookContext = Any  # type: ignore[assignment,misc]
+    MiddlewareContext = Any  # type: ignore[assignment,misc]
+    ModelRequest = Any  # type: ignore[assignment,misc]
     ToolCall = Any  # type: ignore[assignment,misc]
     sdk_gateway = None  # type: ignore[assignment]
+    sdk_middleware = None  # type: ignore[assignment]
     sdk_subagent = None  # type: ignore[assignment]
     sdk_tool = None  # type: ignore[assignment]
     sdk_turn = None  # type: ignore[assignment]
 
     from pydantic import BaseModel
+
+    def sdk_thaw(value: Any) -> Any:  # type: ignore[misc]
+        if isinstance(value, Mapping):
+            return {k: sdk_thaw(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [sdk_thaw(v) for v in value]
+        return value
 
     class ToolParams(BaseModel):  # type: ignore[no-redef]
         pass
@@ -56,6 +75,28 @@ except ImportError:  # Local Windows dev/test environment without hermes_sdk ins
         def __init__(self, message: str) -> None:
             self.message = message
 
+    class EffortEdit:  # type: ignore[no-redef]
+        def __init__(self, effort: Optional[str], carrier: Optional[str] = None, enabled: Optional[bool] = None) -> None:
+            self.effort = effort
+            self.carrier = carrier
+            self.enabled = enabled
+
+    class ReplaceRequest:  # type: ignore[no-redef]
+        def __init__(
+            self,
+            *,
+            request: Mapping[str, Any],
+            reasoning: Optional[EffortEdit] = None,
+            source: Optional[str] = None,
+            reason: Optional[str] = None,
+            name: Optional[str] = None,
+        ) -> None:
+            self.request = request
+            self.reasoning = reasoning
+            self.source = source
+            self.reason = reason
+            self.name = name
+
     class Plugin:  # type: ignore[no-redef]
         def tool(self, *args: Any, **kwargs: Any):
             return lambda fn: fn
@@ -64,6 +105,9 @@ except ImportError:  # Local Windows dev/test environment without hermes_sdk ins
             return lambda fn: fn
 
         def on(self, *args: Any, **kwargs: Any):
+            return lambda fn: fn
+
+        def middleware(self, *args: Any, **kwargs: Any):
             return lambda fn: fn
 
 
@@ -695,6 +739,86 @@ def _on_tool_edit_args(ctx: HookContext, event) -> Optional[ModifyArgs]:
     return None
 
 
+def _resolve_group_id_for_context(transport: Any, ctx: Any, event: Any) -> Optional[str]:
+    """Resolve QQ group OpenID from event.session_id, ctx.session.origin, or session_key."""
+    session_id = str(getattr(event, "session_id", "") or "")
+    if not session_id and ctx is not None:
+        try:
+            sess = ctx.session
+            if sess is not None and getattr(sess, "session_id", None):
+                session_id = str(sess.session_id)
+        except Exception:
+            pass
+    if session_id:
+        resolved = transport.permissions.resolve_session_actors(session_id)
+        if resolved is not None:
+            return resolved[0]
+
+    if ctx is not None:
+        try:
+            origin = ctx.session.origin
+        except Exception:
+            origin = None
+        if origin is not None:
+            platform = str(getattr(origin, "platform", "") or "").strip().lower()
+            chat_type = str(getattr(origin, "chat_type", "") or "").strip().lower()
+            chat_id = str(getattr(origin, "chat_id", "") or "").strip()
+            if platform == "qqbot" and chat_type == "group" and chat_id:
+                return chat_id
+
+    skey = str(getattr(event, "session_key", "") or "")
+    if not skey and ctx is not None:
+        try:
+            skey = str(getattr(ctx.session, "session_key", "") or "")
+        except Exception:
+            skey = ""
+    marker = ":qqbot:group:"
+    idx = skey.find(marker)
+    if idx >= 0:
+        gid = skey[idx + len(marker):].split(":")[0].strip()
+        if gid:
+            return gid
+    return None
+
+
+def _resolve_effective_turn_tool_mode(transport: Any, group_id: str) -> str:
+    """Return ``'none'`` or ``'full'`` for *group_id*, enforcing least-privilege."""
+    getter = getattr(transport, "get_turn_tool_mode", None)
+    raw_mode = str(getter(group_id) if callable(getter) else "full").strip().lower()
+    if raw_mode == "none":
+        return "none"
+    if raw_mode == "full":
+        actors = transport.permissions.get_turn_actors(group_id)
+        if actors and not transport.permissions.effective_actors_are_admin(group_id, actors):
+            return "none"
+    return "full"
+
+
+def _on_llm_request(ctx: MiddlewareContext, event: ModelRequest) -> Optional[ReplaceRequest]:
+    """Strip tool schemas & lower reasoning effort on ``turn_tool_mode == 'none'`` QQ group turns."""
+    transport = _get_transport(ctx)
+    if transport is None or event is None:
+        return None
+    group_id = _resolve_group_id_for_context(transport, ctx, event)
+    if not group_id:
+        return None
+    if _resolve_effective_turn_tool_mode(transport, group_id) != "none":
+        return None
+
+    raw_req = getattr(event, "request", None)
+    if not isinstance(raw_req, Mapping):
+        return None
+    patched = dict(sdk_thaw(raw_req))
+    for key in ("tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"):
+        patched.pop(key, None)
+    logger.debug("[qq-chat-bot] llm_request stripped tools for group=%s (turn_tool_mode=none)", group_id)
+    return ReplaceRequest(
+        request=patched,
+        reasoning=EffortEdit(effort="low"),
+        reason="qq_chat_bot:turn_tool_mode=none",
+    )
+
+
 def _on_tool_before_call(ctx: HookContext, event) -> Optional[ToolBlock]:
     transport = _get_transport(ctx)
     if transport is None or event is None:
@@ -702,6 +826,10 @@ def _on_tool_before_call(ctx: HookContext, event) -> Optional[ToolBlock]:
     tool_name = str(getattr(event, "tool_name", "") or "")
     if not tool_name:
         return None
+    group_id = _resolve_group_id_for_context(transport, ctx, event)
+    if group_id and _resolve_effective_turn_tool_mode(transport, group_id) == "none":
+        logger.info("[qq-chat-bot] tool.before_call blocked tool=%s group=%s (turn_tool_mode=none)", tool_name, group_id)
+        return ToolBlock(message="当前为纯文本直答/转述轮次，禁止调用工具；请直接基于已有信息自然回复。")
     raw_args = getattr(event, "args", None)
     args_dict = dict(raw_args) if raw_args is not None else {}
     session_id = str(getattr(event, "session_id", "") or "")
@@ -717,6 +845,11 @@ def _on_turn_end(ctx: HookContext, event) -> None:
     transport = _get_transport(ctx)
     if transport is None or event is None:
         return
+    group_id = _resolve_group_id_for_context(transport, ctx, event)
+    if group_id:
+        clear_mode = getattr(transport, "clear_turn_tool_mode", None)
+        if callable(clear_mode):
+            clear_mode(group_id)
     session_id = str(getattr(event, "session_id", "") or "")
     if session_id:
         transport.permissions.clear_turn_actors_for_session(session_id)
@@ -732,10 +865,19 @@ def _on_turn_interrupted(ctx: HookContext, event) -> None:
     if idx >= 0:
         group_id = session_key[idx + len(marker):].split(":")[0]
         if group_id:
-            reason = str(getattr(event, "reason", "") or "")
-            logger.debug("[qq-chat-bot] turn.interrupted group=%s reason=%s", group_id, reason)
-            # Hard stops (/stop, /new, /reset) end the turn cleanly without a redirect continuation.
-            if any(k in reason.lower() for k in ("stop", "new", "reset", "cancel")):
+            reason = str(getattr(event, "reason", "") or "").lower()
+            inv = str(getattr(event, "invalidation_reason", "") or "").lower()
+            combined = f"{reason} {inv}"
+            logger.debug("[qq-chat-bot] turn.interrupted group=%s reason=%s inv=%s", group_id, reason, inv)
+            # Shutdown/restart/drain interrupts MUST preserve persisted recovery state!
+            if any(k in combined for k in ("shutdown", "restart", "drain", "sigterm", "sigint")):
+                return
+            # User-initiated hard stops (/stop, /new, /reset): clear active recovery record
+            # while keeping other members' queued turns intact.
+            if any(k in combined for k in ("stop", "new", "reset")):
+                clear_fn = getattr(transport, "clear_recovery_for_group", None)
+                if callable(clear_fn):
+                    clear_fn(group_id, keep_queue=True, user_stopped=True)
                 transport.permissions.clear_turn_actors(group_id)
 
 
@@ -746,3 +888,5 @@ if HERMES_SDK_AVAILABLE:
     tools_plugin.on(sdk_tool.before_call)(_on_tool_before_call)
     tools_plugin.on(sdk_turn.end)(_on_turn_end)
     tools_plugin.on(sdk_turn.interrupted)(_on_turn_interrupted)
+    if sdk_middleware is not None:
+        tools_plugin.middleware(sdk_middleware.llm_request)(_on_llm_request)

@@ -222,6 +222,8 @@ from .constants import (
     MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE,
     SLEEP_RESUME_THRESHOLD_SECONDS)
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
+from .agent_runner import AgentRunResult, ExternalAgentRunner, create_agent_runner
+from . import agy_runner as _agy_runner_registration  # noqa: F401  (registers built-in 'agy' backend)
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
 from .group_window import GroupWindowStore
@@ -293,8 +295,10 @@ _QQ_GROUP_CHANNEL_PROMPT = (
     "当前为 QQ 群聊，每条群消息的格式为 `[HH:MM] 昵称 [身份:..., id:短ID]: 内容`（普通群员省略身份字段）。\n"
     "- `昵称` 是群友的显示名，称呼对方时请使用昵称或你记住的外号；\n"
     "- `id:...` 仅用于区分不同群友（防止对方改昵称后认错人），聊天时不要把 id 当作称呼念出来；\n"
-    "- `身份:...` 表示对方在群里的权限/角色（如主人、管理员）。"
+    "- `身份:...` 表示对方在群里的权限/角色（如主人、管理员）。\n"
+    "- 你在群里擅长自然闲聊、PoE2 维基/查价/装备机制/POB/蓝贴解读、看图翻译、查资料与写脚本，以及面向主人/管理员的记忆管理、定时提醒和本机运维；被问到能做什么时直接用自己的口吻介绍即可。"
 )
+_AGY_PREFIX_RE = re.compile(r"^/agy(?:\s+|$)(.*)$", re.IGNORECASE | re.DOTALL)
 
 # Control commands ALWAYS bypass busy topic judgment & queueing and dispatch directly to Hermes.
 _CONTROL_COMMANDS = frozenset({
@@ -341,9 +345,27 @@ def extract_receipt_from_send_result(result: Any) -> Receipt:
     )
 
 
+def _atomic_fsync_json_write(path: Path, payload: Any) -> None:
+    """Crash-safe atomic JSON write (temp file + flush + fsync + os.replace)."""
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 @dataclass
 class QueuedGroupTurn:
-    """Pending different-topic group @-mention waiting for the current turn to finish."""
+    """Pending different-topic group @-mention (or recovered turn) waiting for dispatch."""
 
     group_id: str
     d: dict[str, Any]
@@ -355,6 +377,12 @@ class QueuedGroupTurn:
     intent: str = "task"
     enqueued_at: float = field(default_factory=time.time)
     merged_msg_ids: list[str] = field(default_factory=list)
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    is_recovery: bool = False
+    turn_actors: list[str] = field(default_factory=list)
+    resume_attempts: int = 0
+    is_proactive: bool = False
+    route: str = ""
 
 
 class QQTransport:
@@ -500,9 +528,15 @@ class QQTransport:
         self._active_group_intent: dict[str, str] = {}
         self._pending_intent_tasks: dict[str, tuple[str, asyncio.Task[str]]] = {}
 
-        # Active turn tracking & different-topic FIFO queue per group
+        # Active turn tracking, different-topic FIFO queue, and crash-safe restart recovery
         self._active_turns: dict[str, ActiveTurnContext] = {}
+        self._active_turn_meta: dict[str, dict[str, Any]] = {}
         self._queued_group_turns: dict[str, deque[QueuedGroupTurn]] = {}
+        self._recovery_path = hermes_home / "qq_chat_bot_recovery.json"
+        self._shutting_down: bool = False
+        self._recovery_scheduled: bool = False
+        self._recovery_task: Optional[asyncio.Task[None]] = None
+        self._user_stopped_groups: set[str] = set()
 
         self._member_aliases_path = hermes_home / "qq_chat_bot_aliases.json"
         self._config_member_aliases: dict[str, str] = {}
@@ -528,6 +562,16 @@ class QQTransport:
             sessions_json_path=hermes_home / "sessions" / "sessions.json",
             agy_bridge_cmd=perm_raw.get("agy_bridge_cmd", "/home/ubuntu/.local/bin/qq-agy-exec"),
             agy_sandbox_workdir=Path(str(perm_raw.get("agy_sandbox_workdir") or "/var/tmp/qq-agy-sandbox/workspace")),
+        )
+        # Per-group main-LLM tool mode ("none" | "full") & pluggable external agent runner
+        self._turn_tool_mode: dict[str, str] = {}
+        self._agy_tasks: dict[str, asyncio.Task[None]] = {}
+        backend_name = str(getattr(proactive_cfg, "direct_agent_backend", "agy") or "agy").strip().lower()
+        self._agent_runner: ExternalAgentRunner = create_agent_runner(
+            backend=backend_name,
+            sandbox_bridge_cmd=self.permissions.agy_bridge_cmd or "/home/ubuntu/.local/bin/qq-agy-exec",
+            default_timeout_seconds=float(getattr(proactive_cfg, "direct_agy_timeout_seconds", 600.0)),
+            state_path=hermes_home / "qq_chat_bot_agent_sessions.json",
         )
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -600,6 +644,8 @@ class QQTransport:
                 logger.warning("[%s] %s%s", self._log_tag, message, hint)
                 return False
 
+        self._shutting_down = False
+        self._recovery_scheduled = False
         try:
             self._http_client = platform_http_client()
             await self._open_gateway_ws(log_url=True)
@@ -618,8 +664,12 @@ class QQTransport:
             return False
 
     async def disconnect(self) -> None:
+        self._shutting_down = True
         self._running = False
+        self._save_recovery_state()
         transports.unregister(self, profile=self._profile_name)
+        await cancel_task(self._recovery_task)
+        self._recovery_task = None
         for gid in list(self._latest_group_event.keys()):
             self.proactive_judge.cancel_debounce(gid)
         for task in list(self._pending_image_tasks.values()):
@@ -634,6 +684,305 @@ class QQTransport:
         with contextlib.suppress(Exception):
             await self.proactive_judge.aclose()
         logger.info("[%s] Disconnected", self._log_tag)
+
+    # ── Crash-safe restart recovery persistence & startup replay ──
+
+    _RECOVERY_PROMPT_PREFIX = "[系统恢复] 上一条请求因服务重启中断，请直接继续完成并回复："
+
+    def _serialize_recovery_state(self) -> dict[str, Any]:
+        groups_out: dict[str, Any] = {}
+        all_gids = set(self._active_turns.keys()) | set(self._queued_group_turns.keys())
+        for gid in sorted(all_gids):
+            entry: dict[str, Any] = {}
+            at = self._active_turns.get(gid)
+            if at is not None:
+                meta = self._active_turn_meta.get(gid) or {}
+                actors = sorted(self.permissions.get_turn_actors(gid))
+                if not actors and at.speaker_id:
+                    actors = [at.speaker_id]
+                entry["active_turn"] = {
+                    "turn_id": at.turn_id,
+                    "group_id": gid,
+                    "msg_id": at.msg_id,
+                    "speaker_id": at.speaker_id,
+                    "speaker_label": at.speaker_label,
+                    "trigger_text": at.trigger_text,
+                    "intent": at.intent,
+                    "is_proactive": at.is_proactive,
+                    "started_at": float(at.started_at),
+                    "timestamp": str(meta.get("timestamp") or ""),
+                    "attachments": list(meta.get("attachments") or []),
+                    "turn_actors": actors,
+                    "reply_delivered": bool(meta.get("reply_delivered", False)),
+                    "resume_attempts": int(meta.get("resume_attempts", 0)),
+                }
+            q = self._queued_group_turns.get(gid)
+            if q:
+                entry["queued_turns"] = [
+                    {
+                        "group_id": item.group_id,
+                        "msg_id": item.msg_id,
+                        "clean_text": item.clean_text,
+                        "member": item.member,
+                        "speaker_label": item.speaker_label,
+                        "timestamp": item.timestamp,
+                        "intent": item.intent,
+                        "enqueued_at": float(item.enqueued_at),
+                        "merged_msg_ids": list(item.merged_msg_ids),
+                        "attachments": list(item.attachments),
+                        "is_recovery": bool(item.is_recovery),
+                        "turn_actors": list(item.turn_actors),
+                        "resume_attempts": int(item.resume_attempts),
+                        "is_proactive": bool(item.is_proactive),
+                    }
+                    for item in q
+                ]
+            if entry:
+                groups_out[gid] = entry
+        return {"version": 1, "updated_at": time.time(), "groups": groups_out}
+
+    def _save_recovery_state(self) -> None:
+        """Atomically persist active turns and queued turns (temp + fsync + replace)."""
+        path = getattr(self, "_recovery_path", None)
+        if path is None:
+            return
+        try:
+            payload = self._serialize_recovery_state()
+            _atomic_fsync_json_write(path, payload)
+        except OSError:
+            logger.warning("[%s] Failed to persist restart recovery state to %s", self._log_tag, path, exc_info=True)
+
+    @property
+    def agy_runner(self) -> ExternalAgentRunner:
+        """Backward-compatible alias for ``self._agent_runner``."""
+        return self._agent_runner
+
+    @agy_runner.setter
+    def agy_runner(self, runner: ExternalAgentRunner) -> None:
+        self._agent_runner = runner
+
+    @property
+    def _agy_runner(self) -> ExternalAgentRunner:
+        return self._agent_runner
+
+    def set_turn_tool_mode(self, group_id: str, mode: str) -> None:
+        if not group_id:
+            return
+        m = str(mode or "full").strip().lower()
+        self._turn_tool_mode[group_id] = "none" if m == "none" else "full"
+
+    def get_turn_tool_mode(self, group_id: str) -> str:
+        if not group_id:
+            return "full"
+        return self._turn_tool_mode.get(group_id, "full")
+
+    def clear_turn_tool_mode(self, group_id: str) -> None:
+        if group_id:
+            self._turn_tool_mode.pop(group_id, None)
+
+    def _cancel_inflight_agy(self, group_id: str, *, clear_conversation: bool = False) -> bool:
+        cancelled = False
+        cancel_sync = getattr(self._agent_runner, "cancel_sync", None)
+        if callable(cancel_sync):
+            cancelled = bool(cancel_sync(group_id))
+        else:
+            self._create_task(self._agent_runner.cancel(group_id))
+        task = self._agy_tasks.pop(group_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+            cancelled = True
+        if clear_conversation:
+            self._agent_runner.clear_conversation(group_id)
+        return cancelled
+
+    async def _cancel_inflight_agent_async(self, group_id: str, *, clear_conversation: bool = False) -> bool:
+        cancelled = bool(await self._agent_runner.cancel(group_id))
+        task = self._agy_tasks.pop(group_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+            cancelled = True
+        if clear_conversation:
+            self._agent_runner.clear_conversation(group_id)
+        return cancelled
+
+    @staticmethod
+    def _strip_agy_prefix(text: str) -> tuple[bool, str]:
+        s = (text or "").strip()
+        m = _AGY_PREFIX_RE.match(s)
+        if not m:
+            return False, s
+        return True, (m.group(1) or "").strip()
+
+    def clear_recovery_for_group(
+        self,
+        group_id: str,
+        *,
+        keep_queue: bool = True,
+        user_stopped: bool = False,
+        clear_agy_session: bool = False,
+    ) -> None:
+        """Clear active turn recovery state for *group_id* (e.g. user /stop, /new, /reset)."""
+        if not group_id:
+            return
+        if user_stopped:
+            self._user_stopped_groups.add(group_id)
+            self._cancel_inflight_agy(group_id, clear_conversation=clear_agy_session)
+        elif clear_agy_session:
+            self._agent_runner.clear_conversation(group_id)
+        self._active_turns.pop(group_id, None)
+        self._active_turn_meta.pop(group_id, None)
+        self.clear_turn_tool_mode(group_id)
+        if not keep_queue:
+            self._queued_group_turns.pop(group_id, None)
+        self._save_recovery_state()
+
+    def _schedule_startup_recovery(self) -> None:
+        """Schedule one-shot startup replay once QQ WS is READY."""
+        if self._recovery_scheduled or self._shutting_down:
+            return
+        cfg = self.proactive_judge.config
+        if not bool(getattr(cfg, "recovery_enabled", True)):
+            self._recovery_scheduled = True
+            return
+        self._recovery_scheduled = True
+        task = self._create_task(self._run_startup_recovery())
+        if task is not None:
+            self._recovery_task = task
+
+    async def _run_startup_recovery(self, *, now: Optional[float] = None) -> int:
+        """Load persisted unfinished turns after startup delay and replay them in FIFO order."""
+        cfg = self.proactive_judge.config
+        if not bool(getattr(cfg, "recovery_enabled", True)):
+            return 0
+        delay = max(0.0, float(getattr(cfg, "recovery_startup_delay_seconds", 5.0)))
+        if delay > 0:
+            await asyncio.sleep(delay)
+        if self._shutting_down or self._dispatch is None:
+            return 0
+
+        path = getattr(self, "_recovery_path", None)
+        if path is None or not path.exists():
+            return 0
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            logger.warning("[%s] Failed to read recovery state from %s", self._log_tag, path, exc_info=True)
+            return 0
+        if not isinstance(raw, dict):
+            return 0
+
+        ts_now = time.time() if now is None else float(now)
+        max_age = max(0.0, float(getattr(cfg, "recovery_max_age_seconds", 600.0)))
+        max_attempts = max(1, int(getattr(cfg, "recovery_max_attempts", 1)))
+        raw_groups = raw.get("groups")
+        if not isinstance(raw_groups, dict) or not raw_groups:
+            return 0
+
+        groups_to_drain: list[str] = []
+        for gid, gdata in raw_groups.items():
+            if not isinstance(gdata, dict) or not gid:
+                continue
+            self._chat_type_map[gid] = "group"
+            recovered_items: list[QueuedGroupTurn] = []
+
+            at = gdata.get("active_turn")
+            if isinstance(at, dict):
+                started_at = float(at.get("started_at") or 0.0)
+                age = ts_now - started_at if started_at > 0 else max_age + 1.0
+                reply_delivered = bool(at.get("reply_delivered", False))
+                attempts = int(at.get("resume_attempts", 0))
+                if reply_delivered:
+                    logger.info("[%s] Recovery skipped group=%s active_turn (already delivered)", self._log_tag, gid)
+                elif age > max_age:
+                    logger.info("[%s] Recovery dropped stale active_turn group=%s (age=%.0fs > %.0fs)", self._log_tag, gid, age, max_age)
+                elif attempts >= max_attempts:
+                    logger.info("[%s] Recovery dropped active_turn group=%s (attempts=%d >= %d)", self._log_tag, gid, attempts, max_attempts)
+                else:
+                    raw_text = str(at.get("trigger_text") or "").strip()
+                    if raw_text and not raw_text.startswith(self._RECOVERY_PROMPT_PREFIX):
+                        rec_text = f"{self._RECOVERY_PROMPT_PREFIX}\n{raw_text}"
+                    else:
+                        rec_text = raw_text or self._RECOVERY_PROMPT_PREFIX
+                    atts = [dict(a) for a in (at.get("attachments") or []) if isinstance(a, dict)]
+                    actors = [str(a).strip() for a in (at.get("turn_actors") or []) if str(a or "").strip()]
+                    speaker_id = str(at.get("speaker_id") or "")
+                    if not actors and speaker_id:
+                        actors = [speaker_id]
+                    recovered_items.append(
+                        QueuedGroupTurn(
+                            group_id=gid,
+                            d={"group_openid": gid, "attachments": atts},
+                            msg_id=str(at.get("msg_id") or ""),
+                            clean_text=rec_text,
+                            member=speaker_id,
+                            speaker_label=str(at.get("speaker_label") or self.resolve_speaker_label(speaker_id, group_id=gid)),
+                            timestamp=str(at.get("timestamp") or ""),
+                            intent=str(at.get("intent") or "task"),
+                            enqueued_at=started_at or ts_now,
+                            attachments=atts,
+                            is_recovery=True,
+                            turn_actors=actors,
+                            resume_attempts=attempts + 1,
+                            is_proactive=bool(at.get("is_proactive", False)),
+                        )
+                    )
+
+            for qitem in gdata.get("queued_turns") or []:
+                if not isinstance(qitem, dict):
+                    continue
+                enq_at = float(qitem.get("enqueued_at") or 0.0)
+                age = ts_now - enq_at if enq_at > 0 else max_age + 1.0
+                attempts = int(qitem.get("resume_attempts", 0))
+                if age > max_age:
+                    logger.info("[%s] Recovery dropped stale queued turn group=%s (age=%.0fs > %.0fs)", self._log_tag, gid, age, max_age)
+                    continue
+                if attempts >= max_attempts:
+                    logger.info("[%s] Recovery dropped queued turn group=%s (attempts=%d >= %d)", self._log_tag, gid, attempts, max_attempts)
+                    continue
+                atts = [dict(a) for a in (qitem.get("attachments") or []) if isinstance(a, dict)]
+                member = str(qitem.get("member") or "")
+                actors = [str(a).strip() for a in (qitem.get("turn_actors") or []) if str(a or "").strip()]
+                if not actors and member:
+                    actors = [member]
+                recovered_items.append(
+                    QueuedGroupTurn(
+                        group_id=gid,
+                        d={"group_openid": gid, "attachments": atts},
+                        msg_id=str(qitem.get("msg_id") or ""),
+                        clean_text=str(qitem.get("clean_text") or ""),
+                        member=member,
+                        speaker_label=str(qitem.get("speaker_label") or self.resolve_speaker_label(member, group_id=gid)),
+                        timestamp=str(qitem.get("timestamp") or ""),
+                        intent=str(qitem.get("intent") or "task"),
+                        enqueued_at=enq_at or ts_now,
+                        merged_msg_ids=[str(m) for m in (qitem.get("merged_msg_ids") or []) if m],
+                        attachments=atts,
+                        is_recovery=True,
+                        turn_actors=actors,
+                        resume_attempts=attempts + 1,
+                        is_proactive=bool(qitem.get("is_proactive", False)),
+                    )
+                )
+
+            if recovered_items:
+                existing = self._queued_group_turns.get(gid)
+                new_q: deque[QueuedGroupTurn] = deque(recovered_items)
+                if existing:
+                    new_q.extend(existing)
+                self._queued_group_turns[gid] = new_q
+                groups_to_drain.append(gid)
+
+        # Persist incremented resume_attempts (and drop stale/delivered entries) BEFORE dispatching!
+        self._save_recovery_state()
+
+        dispatched_count = 0
+        for gid in groups_to_drain:
+            if self._shutting_down or gid in self._active_turns:
+                continue
+            if await self._drain_next_queued_turn(gid):
+                dispatched_count += 1
+                logger.info("[%s] Startup recovery dispatched head turn for group=%s", self._log_tag, gid)
+        return dispatched_count
 
     # ── ProcessingTransport lifecycle hooks (exact turn start/end from Hermes) ──
 
@@ -661,15 +1010,32 @@ class QQTransport:
     ) -> None:
         """Called by Hermes ``PluginAdapter`` when a turn finishes (success/failure/cancelled).
 
-        Clears active turn state + turn_actors, then drains the next queued different-topic
-        @-mention (FIFO) or re-schedules proactive Judge if non-@ messages arrived while busy.
+        - During shutdown or non-user-initiated ``cancelled``: preserves persisted recovery state
+          and NEVER drains queued turns (prevents dispatching into ``runtime_draining``).
+        - On normal completion (or explicit user ``/stop``): clears active turn + turn_actors,
+          persists state, then drains next queued turn (FIFO) or re-evaluates non-@ messages.
         """
-        del message_id, outcome
+        del message_id
         if not chat_id or self._guess_chat_type(chat_id) != "group":
             return
+
+        was_user_stopped = chat_id in self._user_stopped_groups
+        self._user_stopped_groups.discard(chat_id)
+
+        if self._shutting_down or (outcome == "cancelled" and not was_user_stopped):
+            logger.info(
+                "[%s] Preserving recovery state on %s finish for group=%s (shutting_down=%s)",
+                self._log_tag, outcome, chat_id, self._shutting_down,
+            )
+            self._save_recovery_state()
+            return
+
         self._active_turns.pop(chat_id, None)
+        self._active_turn_meta.pop(chat_id, None)
+        self.clear_turn_tool_mode(chat_id)
         self.proactive_judge.mark_idle(chat_id)
         self.permissions.clear_turn_actors(chat_id)
+        self._save_recovery_state()
 
         # Drain next queued different-topic @-mention (FIFO)
         if await self._drain_next_queued_turn(chat_id):
@@ -1026,6 +1392,7 @@ class QQTransport:
                 if isinstance(d, dict):  # store session_id for resume
                     self._session_id = d.get("session_id")
                     logger.info("[%s] Ready, session_id=%s", self._log_tag, self._session_id)
+                self._schedule_startup_recovery()
             elif t == "RESUMED":
                 logger.info("[%s] Session resumed", self._log_tag)
             elif t in self._INBOUND_HANDLERS:
@@ -1593,7 +1960,8 @@ class QQTransport:
         clean_text = self._strip_qq_noise(
             self._strip_bot_mentions(content, mentions, fallback_strip_leading=True)
         )
-        is_slash_cmd = clean_text.startswith("/")
+        is_agy_prefixed, _ = self._strip_agy_prefix(clean_text)
+        is_slash_cmd = clean_text.startswith("/") and not is_agy_prefixed
         display_text = clean_text if is_slash_cmd else self._format_mentions_in_text(clean_text, group_id=group_openid, mentions=mentions)
         window_atts = self._extract_window_attachments(d.get("attachments"))
         att_summary = self._summarize_attachments(window_atts)
@@ -1632,6 +2000,14 @@ class QQTransport:
         for followup (interrupt/redirect) vs new_topic (queue)."""
         group_openid = str(d.get("group_openid", ""))
         if self._is_control_command(display_text):
+            cmd_name = _extract_slash_command_name(display_text)
+            if cmd_name in ("stop", "new", "reset"):
+                self.clear_recovery_for_group(
+                    group_openid,
+                    keep_queue=True,
+                    user_stopped=True,
+                    clear_agy_session=(cmd_name in ("new", "reset")),
+                )
             await self._dispatch_group_to_main(
                 d, msg_id, display_text, member, timestamp,
                 is_proactive=False, is_control_cmd=True,
@@ -1664,12 +2040,14 @@ class QQTransport:
         if decision.relation == "followup":
             # Anyone can interrupt when Judge determines it's a followup; monotonically add actor
             # so mixed-actor turns downgrade to least-privilege (never escalate).
+            await self._cancel_inflight_agent_async(group_openid, clear_conversation=False)
             self.permissions.add_turn_actor(group_openid, member)
             await self._dispatch_group_to_main(
                 d, msg_id, display_text, member, timestamp,
                 is_proactive=False,
                 selected_seqs=decision.relevant_seqs,
                 turn_intent=decision.intent,
+                turn_route=getattr(decision, "route", None),
                 is_followup=True,
             )
             return
@@ -1677,6 +2055,7 @@ class QQTransport:
         await self._enqueue_group_turn(
             group_openid, d, msg_id, display_text, member, speaker_label, timestamp,
             intent=decision.intent,
+            route=str(getattr(decision, "route", "") or ""),
         )
 
     async def _enqueue_group_turn(
@@ -1690,20 +2069,25 @@ class QQTransport:
         timestamp: str,
         *,
         intent: str = "task",
+        route: str = "",
     ) -> None:
         """Queue a different-topic @-mention without interrupting the active turn or consuming
         window entries yet. Merges consecutive @-mentions from the same sender."""
         q = self._queued_group_turns.setdefault(group_openid, deque())
-        if q and q[-1].member == member:
+        window_atts = self._extract_window_attachments(d.get("attachments"))
+        if q and q[-1].member == member and not q[-1].is_recovery:
             prev = q[-1]
             prev.clean_text = f"{prev.clean_text}\n{clean_text}".strip() if prev.clean_text else clean_text
             prev.d = d
             prev.msg_id = msg_id
             prev.timestamp = timestamp
+            if window_atts:
+                prev.attachments.extend(window_atts)
             if intent == "task":
                 prev.intent = "task"
             if msg_id:
                 prev.merged_msg_ids.append(msg_id)
+            self._save_recovery_state()
             logger.info(
                 "[%s] Merged consecutive queued @-mention group=%s member=%s queue_len=%d",
                 self._log_tag, group_openid, member[-6:], len(q),
@@ -1728,8 +2112,12 @@ class QQTransport:
                 timestamp=timestamp,
                 intent=intent,
                 merged_msg_ids=[msg_id] if msg_id else [],
+                attachments=window_atts,
+                turn_actors=[member] if member else [],
+                route=route,
             )
         )
+        self._save_recovery_state()
         logger.info(
             "[%s] Queued different-topic @-mention group=%s member=%s msg_id=%s queue_len=%d",
             self._log_tag, group_openid, member[-6:], msg_id, len(q),
@@ -1744,7 +2132,9 @@ class QQTransport:
                 logger.debug("[%s] Failed to send queue ack for group=%s: %s", self._log_tag, group_openid, exc)
 
     async def _drain_next_queued_turn(self, group_openid: str) -> bool:
-        """Pop and dispatch the next queued different-topic @-mention for *group_openid*."""
+        """Pop and dispatch the next queued different-topic @-mention (or recovered turn)."""
+        if self._shutting_down:
+            return False
         q = self._queued_group_turns.get(group_openid)
         if not q:
             return False
@@ -1752,8 +2142,8 @@ class QQTransport:
         if not q:
             self._queued_group_turns.pop(group_openid, None)
         logger.info(
-            "[%s] Draining queued turn group=%s member=%s msg_id=%s remaining=%d",
-            self._log_tag, group_openid, next_turn.member[-6:], next_turn.msg_id, len(q),
+            "[%s] Draining queued turn group=%s member=%s msg_id=%s recovery=%s remaining=%d",
+            self._log_tag, group_openid, next_turn.member[-6:], next_turn.msg_id, next_turn.is_recovery, len(q),
         )
         await self._dispatch_group_to_main(
             next_turn.d,
@@ -1761,8 +2151,11 @@ class QQTransport:
             next_turn.clean_text,
             next_turn.member,
             next_turn.timestamp,
-            is_proactive=False,
+            is_proactive=next_turn.is_proactive,
             turn_intent=next_turn.intent,
+            turn_route=next_turn.route or None,
+            restored_actors=next_turn.turn_actors if next_turn.is_recovery else None,
+            resume_attempts=next_turn.resume_attempts,
         )
         return True
 
@@ -1796,6 +2189,7 @@ class QQTransport:
                 latest = self._latest_group_event.get(group_openid)
                 if not latest:
                     return
+                await self._cancel_inflight_agent_async(group_openid, clear_conversation=False)
                 self.permissions.add_turn_actor(group_openid, latest["member"])
                 await self._dispatch_group_to_main(
                     latest["d"],
@@ -1806,6 +2200,7 @@ class QQTransport:
                     is_proactive=True,
                     selected_seqs=decision.relevant_seqs,
                     turn_intent=decision.intent,
+                    turn_route=getattr(decision, "route", None),
                     is_followup=True,
                 )
             elif decision.relation == "new_topic" or decision.degraded:
@@ -1820,9 +2215,9 @@ class QQTransport:
             logger.debug("[%s] Proactive judge skipped (%s) for group=%s", self._log_tag, decision.skipped_reason, group_openid)
             return
         logger.info(
-            "[%s] Proactive judge group=%s to=%s score=%d threshold=%d intent=%s reply=%s relevant_seqs=%s reason=%s",
+            "[%s] Proactive judge group=%s to=%s score=%d threshold=%d intent=%s route=%s reply=%s relevant_seqs=%s reason=%s",
             self._log_tag, group_openid, decision.addressed_to, decision.score, decision.threshold,
-            decision.intent, decision.should_reply, decision.relevant_seqs, decision.reason,
+            decision.intent, getattr(decision, "route", "quick_chat"), decision.should_reply, decision.relevant_seqs, decision.reason,
         )
         if not decision.should_reply:
             return
@@ -1838,6 +2233,7 @@ class QQTransport:
             is_proactive=True,
             selected_seqs=decision.relevant_seqs,
             turn_intent=decision.intent,
+            turn_route=getattr(decision, "route", None),
         )
 
     def _load_member_aliases(self) -> None:
@@ -2108,8 +2504,11 @@ class QQTransport:
         is_proactive: bool = False,
         selected_seqs: Optional[list[int]] = None,
         turn_intent: Optional[str] = None,
+        turn_route: Optional[str] = None,
         is_followup: bool = False,
         is_control_cmd: bool = False,
+        restored_actors: Optional[list[str]] = None,
+        resume_attempts: int = 0,
     ) -> None:
         group_openid = str(d.get("group_openid", ""))
         speaker_label = self.resolve_speaker_label(member, group_id=group_openid)
@@ -2122,15 +2521,25 @@ class QQTransport:
         if is_proactive:
             self._mark_proactive_msg_id(msg_id)
 
+        forced_agy, agy_stripped = self._strip_agy_prefix(clean_text)
+        if forced_agy:
+            clean_text = agy_stripped or clean_text
+            turn_route = "agy_task"
+            turn_intent = "task"
+
         # Slash commands (e.g. "@小诗 /model ...") must reach Hermes gateway
         # verbatim starting with "/" so command routing triggers, and should
         # NOT consume unread sliding-window chat messages.
-        is_slash_cmd = (not is_proactive) and clean_text.startswith("/")
+        is_slash_cmd = (not is_proactive) and (not forced_agy) and clean_text.startswith("/")
+        direct_agy_enabled = bool(getattr(self.proactive_judge.config, "direct_agy_enabled", True))
+        resolved_route: str = turn_route or "quick_chat"
+        prior_context_text: str = ""
         extra_image_urls: list[str] = []
         extra_image_types: list[str] = []
         ingest_attachments = d.get("attachments")
         if is_slash_cmd:
             self._active_group_intent[group_openid] = "task"
+            resolved_route = "hermes_native"
             final_text = clean_text
         else:
             await self._await_pending_group_images(group_openid)
@@ -2141,7 +2550,24 @@ class QQTransport:
                     group_openid, exclude_msg_id=msg_id
                 )
                 if not is_proactive:
-                    if undelivered_prior:
+                    if direct_agy_enabled and (turn_route is None or undelivered_prior):
+                        delivered_view, _ = self.group_window.get_judge_view(group_openid)
+                        route_dec = await self.proactive_judge.classify_for_dispatch(
+                            group_openid,
+                            delivered_view,
+                            undelivered_prior,
+                            speaker_label,
+                            clean_text,
+                        )
+                        if resolved_intent is None:
+                            resolved_intent = route_dec.intent
+                        if turn_route is None:
+                            resolved_route = route_dec.route
+                        if undelivered_prior and selected_seqs is None:
+                            selected_seqs = route_dec.relevant_seqs
+                        elif not undelivered_prior:
+                            selected_seqs = []
+                    elif undelivered_prior:
                         delivered_view, _ = self.group_window.get_judge_view(group_openid)
                         resolved_intent, selected_seqs = await self.proactive_judge.classify_and_filter(
                             group_openid, delivered_view, undelivered_prior, speaker_label, clean_text
@@ -2162,11 +2588,12 @@ class QQTransport:
                 )
                 if undelivered_prior:
                     logger.info(
-                        "[%s] Smart context filter (%s) group=%s intent=%s kept=%d/%d seqs=%s",
+                        "[%s] Smart context filter (%s) group=%s intent=%s route=%s kept=%d/%d seqs=%s",
                         self._log_tag,
                         "proactive" if is_proactive else "@-mention",
                         group_openid,
                         resolved_intent or "pending",
+                        resolved_route,
                         len(prior_entries),
                         len(undelivered_prior),
                         [e.seq for e in prior_entries],
@@ -2174,12 +2601,21 @@ class QQTransport:
             else:
                 prior_entries = self.group_window.consume_for_main(group_openid, exclude_msg_id=msg_id)
                 if not is_proactive:
-                    self._pending_intent_tasks[group_openid] = (
-                        msg_id,
-                        asyncio.create_task(
-                            self.proactive_judge.classify_intent(speaker_label, clean_text)
-                        ),
-                    )
+                    if direct_agy_enabled and turn_route is None:
+                        delivered_view, _ = self.group_window.get_judge_view(group_openid)
+                        route_dec = await self.proactive_judge.classify_for_dispatch(
+                            group_openid, delivered_view, [], speaker_label, clean_text
+                        )
+                        if resolved_intent is None:
+                            resolved_intent = route_dec.intent
+                        resolved_route = route_dec.route
+                    else:
+                        self._pending_intent_tasks[group_openid] = (
+                            msg_id,
+                            asyncio.create_task(
+                                self.proactive_judge.classify_intent(speaker_label, clean_text)
+                            ),
+                        )
 
             if resolved_intent is not None:
                 self._active_group_intent[group_openid] = resolved_intent
@@ -2272,14 +2708,15 @@ class QQTransport:
             ts_str = self._parse_qq_timestamp(timestamp).astimezone().strftime("%H:%M")
             current_line = f"[{ts_str}] {speaker_label}: {current_body}" if current_body else f"[{ts_str}] {speaker_label}:"
             if prior_entries:
-                context_block = self.group_window.format_context_block(
+                prior_context_text = self.group_window.format_context_block(
                     prior_entries, media_labels_by_seq=media_labels_by_seq
                 )
-                final_text = f"{context_block}\n---\n{current_line}"
+                final_text = f"{prior_context_text}\n---\n{current_line}"
             else:
                 final_text = current_line
 
         if not is_control_cmd:
+            window_atts = self._extract_window_attachments(d.get("attachments"))
             if is_followup:
                 self.permissions.add_turn_actor(group_openid, member)
                 if group_openid in self._active_turns and clean_text:
@@ -2295,8 +2732,17 @@ class QQTransport:
                         is_proactive=cur.is_proactive,
                         started_at=cur.started_at,
                     )
+                meta = self._active_turn_meta.setdefault(
+                    group_openid,
+                    {"timestamp": timestamp, "attachments": [], "reply_delivered": False, "resume_attempts": 0},
+                )
+                if window_atts:
+                    meta["attachments"] = list(meta.get("attachments") or []) + window_atts
             else:
-                self.permissions.reset_turn_actors(group_openid, member)
+                if restored_actors:
+                    self.permissions.restore_turn_actors(group_openid, restored_actors)
+                else:
+                    self.permissions.reset_turn_actors(group_openid, member)
                 self._active_turns[group_openid] = ActiveTurnContext(
                     turn_id=uuid.uuid4().hex[:10],
                     group_id=group_openid,
@@ -2307,7 +2753,84 @@ class QQTransport:
                     intent=turn_intent or self._active_group_intent.get(group_openid, "task"),
                     is_proactive=is_proactive,
                 )
+                self._active_turn_meta[group_openid] = {
+                    "timestamp": timestamp,
+                    "attachments": window_atts,
+                    "reply_delivered": False,
+                    "resume_attempts": int(resume_attempts),
+                }
             self.proactive_judge.mark_busy(group_openid)
+            self._save_recovery_state()
+
+        # Route enforcement when direct_agy_enabled is active on non-command group messages
+        if direct_agy_enabled and (not is_slash_cmd) and (not is_control_cmd):
+            actors = self.permissions.get_turn_actors(group_openid)
+            is_pure_admin = self.permissions.effective_actors_are_admin(group_openid, actors)
+
+            if resolved_route == "hermes_native":
+                if is_pure_admin:
+                    self.set_turn_tool_mode(group_openid, "full")
+                    logger.info("[%s] Dispatch route=hermes_native (full) group=%s", self._log_tag, group_openid)
+                else:
+                    resolved_route = "quick_chat"
+                    self.set_turn_tool_mode(group_openid, "none")
+                    logger.info(
+                        "[%s] Downgraded route=hermes_native -> quick_chat (non-admin/mixed actors) group=%s",
+                        self._log_tag, group_openid,
+                    )
+            elif resolved_route == "agy_task":
+                # Resolve any remaining raw image attachments so AGY reads them directly
+                # without triggering main-model vision_analyze.
+                agy_image_paths = list(extra_image_urls)
+                non_image_attachments = ingest_attachments
+                if self._has_image_attachments(ingest_attachments):
+                    att_res = await self._process_attachments(ingest_attachments)
+                    for p in att_res.get("image_urls") or ():
+                        if p and p not in agy_image_paths:
+                            agy_image_paths.append(p)
+                    if isinstance(ingest_attachments, list):
+                        non_image_attachments = [
+                            a for a in ingest_attachments
+                            if not (
+                                isinstance(a, dict)
+                                and str(a.get("content_type") or "").strip().lower().startswith("image/")
+                            )
+                        ]
+                agy_prompt_text = (
+                    self._active_turns[group_openid].trigger_text
+                    if is_followup and group_openid in self._active_turns
+                    else clean_text
+                )
+                logger.info(
+                    "[%s] Dispatch route=agy_task group=%s pure_admin=%s images=%d followup=%s",
+                    self._log_tag, group_openid, is_pure_admin, len(agy_image_paths), is_followup,
+                )
+                coro = self._run_agy_and_polish(
+                    d=d,
+                    group_openid=group_openid,
+                    msg_id=msg_id,
+                    member=member,
+                    speaker_label=speaker_label,
+                    timestamp=timestamp,
+                    agy_user_text=agy_prompt_text,
+                    prior_context_text=prior_context_text,
+                    final_text=final_text,
+                    agy_image_paths=agy_image_paths,
+                    non_image_attachments=non_image_attachments,
+                    is_pure_admin=is_pure_admin,
+                    is_followup=is_followup,
+                )
+                task = self._create_task(coro)
+                if task is not None:
+                    self._agy_tasks[group_openid] = task
+                else:
+                    await coro
+                return
+            else:
+                self.set_turn_tool_mode(group_openid, "none")
+                logger.info("[%s] Dispatch route=quick_chat (tools=none) group=%s", self._log_tag, group_openid)
+        else:
+            self.set_turn_tool_mode(group_openid, "full")
 
         try:
             await self._ingest(
@@ -2319,9 +2842,101 @@ class QQTransport:
         except Exception:
             if not is_control_cmd and not is_followup:
                 self._active_turns.pop(group_openid, None)
+                self._active_turn_meta.pop(group_openid, None)
+                self.clear_turn_tool_mode(group_openid)
                 self.proactive_judge.mark_idle(group_openid)
                 self.permissions.clear_turn_actors(group_openid)
+                self._save_recovery_state()
             raise
+
+    async def _run_agy_and_polish(
+        self,
+        *,
+        d: dict[str, Any],
+        group_openid: str,
+        msg_id: str,
+        member: str,
+        speaker_label: str,
+        timestamp: str,
+        agy_user_text: str,
+        prior_context_text: str,
+        final_text: str,
+        agy_image_paths: list[str],
+        non_image_attachments: Any,
+        is_pure_admin: bool,
+        is_followup: bool,
+    ) -> None:
+        """Run ``AgyRunner`` asynchronously, then polish via main persona with ``tools=none``."""
+        cfg = self.proactive_judge.config
+        timeout_s = float(getattr(cfg, "direct_agy_timeout_seconds", 600.0))
+        admin_use_host = bool(getattr(cfg, "direct_agy_admin_use_host", False))
+        polish_with_main = bool(getattr(cfg, "direct_agy_polish_with_main", True))
+
+        try:
+            res: AgentRunResult = await self._agent_runner.run(
+                group_openid,
+                agy_user_text,
+                speaker_label=speaker_label,
+                prior_context=prior_context_text,
+                image_paths=agy_image_paths,
+                is_pure_admin=is_pure_admin,
+                admin_use_host=admin_use_host,
+                timeout_seconds=timeout_s,
+                resume=True,
+            )
+        except asyncio.CancelledError:
+            logger.info("[%s] External agent task cancelled for group=%s backend=%s", self._log_tag, group_openid, self._agent_runner.backend_name)
+            return
+        except Exception as exc:
+            logger.warning("[%s] External agent task raised for group=%s backend=%s: %s", self._log_tag, group_openid, self._agent_runner.backend_name, exc, exc_info=True)
+            res = AgentRunResult(ok=False, error=str(exc), backend=self._agent_runner.backend_name)
+        finally:
+            cur_task = asyncio.current_task()
+            if self._agy_tasks.get(group_openid) is cur_task:
+                self._agy_tasks.pop(group_openid, None)
+
+        if res.cancelled or self._shutting_down:
+            return
+
+        if not polish_with_main:
+            reply_body = res.text if res.ok and res.text else f"刚才查询没成功（{res.error or '未知原因'}），待会再试试吧。"
+            try:
+                await self._send_group_text(group_openid, reply_body, reply_to=msg_id)
+            finally:
+                await self.processing_finished(group_openid, msg_id, "success")
+            return
+
+        if res.ok and res.text:
+            agy_block = (
+                "[AGY 核实结果]\n"
+                f"{res.text}\n"
+                "---\n"
+                "请直接基于以上核实结果，用你平时在群里的自然口吻简洁回复群友（不要提及 AGY、底层工具或核实过程，也不要调用任何工具）。"
+            )
+        else:
+            agy_block = (
+                f"[AGY 核实失败: {res.error or '未知错误'}]\n"
+                "请用你平时在群里的自然口吻简短告知群友这次查询/处理暂时没成功，不要提及底层系统或调用工具。"
+            )
+        polished_prompt = f"{final_text}\n\n{agy_block}"
+        self.set_turn_tool_mode(group_openid, "none")
+
+        try:
+            await self._ingest(
+                d, msg_id, polished_prompt, non_image_attachments, timestamp,
+                chat_id=group_openid, qq_chat_type="group", user_id=member, chat_type="group",
+                extra_image_urls=[], extra_image_media_types=[],
+                channel_prompt=_QQ_GROUP_CHANNEL_PROMPT,
+            )
+        except Exception:
+            logger.warning("[%s] Failed to ingest AGY polish turn for group=%s", self._log_tag, group_openid, exc_info=True)
+            self._active_turns.pop(group_openid, None)
+            self._active_turn_meta.pop(group_openid, None)
+            self.clear_turn_tool_mode(group_openid)
+            self.proactive_judge.mark_idle(group_openid)
+            self.permissions.clear_turn_actors(group_openid)
+            self._save_recovery_state()
+            await self._drain_next_queued_turn(group_openid)
 
     async def _handle_guild_message(self, d, msg_id, content, author, timestamp) -> None:
         channel_id = str(d.get("channel_id", ""))
@@ -2960,20 +3575,41 @@ class QQTransport:
         s = (content or "").lstrip()
         return s.startswith("⏳")
 
+    @staticmethod
+    def _is_shutdown_notice_text(content: str) -> bool:
+        """True for Hermes gateway shutdown/interruption notices (must never mark reply_delivered)."""
+        low = (content or "").strip().lower()
+        if not low:
+            return False
+        return any(
+            marker in low
+            for marker in (
+                "gateway shutting down",
+                "hermes is shutting down",
+                "operation interrupted:",
+                "this turn was interrupted and will not be run again",
+            )
+        )
+
     def _on_group_reply_delivered(self, group_id: str, content: str, *, interim: bool = False) -> None:
-        """Record bot reply into the group sliding window.
+        """Record bot reply into the group sliding window and mark ``reply_delivered=True``
+        for idempotent restart recovery.
 
         IMPORTANT: Never calls ``mark_idle`` here! Turn-end unlocking and queued-turn
-        draining are driven exclusively by ``processing_finished`` (ProcessingTransport),
-        so mid-turn tool sends (e.g. ``qq_send_group_message``) or interim replies never
-        prematurely unlock the group.
+        draining are driven exclusively by ``processing_finished`` (ProcessingTransport).
         """
         if interim or self._is_progress_status_text(content):
             self.proactive_judge.mark_busy(group_id)
             return
+        if self._is_shutdown_notice_text(content):
+            return
         self.group_window.record_message(
             group_id, self._app_id or "bot", content, role="bot"
         )
+        meta = self._active_turn_meta.get(group_id)
+        if meta is not None and not meta.get("reply_delivered"):
+            meta["reply_delivered"] = True
+            self._save_recovery_state()
 
     @staticmethod
     def truncate_message(content: str, max_length: int) -> list[str]:

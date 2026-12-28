@@ -127,6 +127,15 @@ class ProactiveConfig:
     max_delivered_messages: int = 12
     max_undelivered_messages: int = 15
     queue_ack_text: str = "收到，手上任务做完回你"
+    recovery_enabled: bool = True
+    recovery_max_age_seconds: float = 600.0
+    recovery_startup_delay_seconds: float = 5.0
+    recovery_max_attempts: int = 1
+    direct_agy_enabled: bool = True
+    direct_agent_backend: str = "agy"
+    direct_agy_polish_with_main: bool = True
+    direct_agy_timeout_seconds: float = 600.0
+    direct_agy_admin_use_host: bool = False
     vision_model: Optional[dict[str, Any]] = None
     judge_model: JudgeModelConfig = field(default_factory=JudgeModelConfig)
     groups: dict[str, GroupProactiveOverride] = field(default_factory=dict)
@@ -212,6 +221,15 @@ class ProactiveConfig:
             max_delivered_messages=max(0, int(max_del_raw)),
             max_undelivered_messages=max(1, int(max_undel_raw)),
             queue_ack_text=queue_ack_text,
+            recovery_enabled=bool(raw.get("recovery_enabled", True)),
+            recovery_max_age_seconds=max(0.0, float(raw.get("recovery_max_age_seconds", 600.0))),
+            recovery_startup_delay_seconds=max(0.0, float(raw.get("recovery_startup_delay_seconds", 5.0))),
+            recovery_max_attempts=max(0, int(raw.get("recovery_max_attempts", 1))),
+            direct_agy_enabled=bool(raw.get("direct_agy_enabled", True)),
+            direct_agent_backend=str(raw.get("direct_agent_backend") or "agy").strip().lower() or "agy",
+            direct_agy_polish_with_main=bool(raw.get("direct_agy_polish_with_main", True)),
+            direct_agy_timeout_seconds=max(5.0, float(raw.get("direct_agy_timeout_seconds", 600.0))),
+            direct_agy_admin_use_host=bool(raw.get("direct_agy_admin_use_host", False)),
             vision_model=(
                 _thaw_value(raw.get("vision_model"))
                 if isinstance(raw.get("vision_model"), Mapping)
@@ -249,6 +267,8 @@ class JudgeDecision:
     addressed_to: str = "unclear"  # "bot" | "others" | "group" | "unclear"
     skipped_reason: str = ""
     degraded: bool = False
+    route: str = "quick_chat"  # "quick_chat" | "agy_task" | "hermes_native"
+    route_confidence: float = 0.0
 
 
 @dataclass
@@ -259,6 +279,28 @@ class BusyRelationDecision:
     relevant_seqs: Optional[list[int]] = None
     reason: str = ""
     degraded: bool = False
+    route: str = "quick_chat"  # "quick_chat" | "agy_task" | "hermes_native"
+    route_confidence: float = 0.0
+
+
+@dataclass
+class RouteDecision:
+    intent: str = "chat"  # "chat" | "task"
+    route: str = "quick_chat"  # "quick_chat" | "agy_task" | "hermes_native"
+    route_confidence: float = 0.0
+    relevant_seqs: list[int] = field(default_factory=list)
+    degraded: bool = False
+
+
+_ROUTE_CHOICES: tuple[str, ...] = ("quick_chat", "agy_task", "hermes_native")
+
+
+def _has_agy_prefix(text: Optional[str]) -> bool:
+    """Return True when *text* starts with the explicit ``/agy `` trigger prefix."""
+    if not text:
+        return False
+    stripped = str(text).lstrip()
+    return stripped.lower().startswith("/agy ") or stripped.lower() == "/agy"
 
 
 class _SystemOneError(Exception):
@@ -635,6 +677,17 @@ class ProactiveJudge:
             },
         }
 
+    def _route_question(self) -> dict[str, Any]:
+        return {
+            "type": "choice",
+            "instructions": "决定处理最新/当前消息的最佳执行路由。",
+            "criteria": {
+                "quick_chat": "日常闲聊、吐槽、寒暄、夸奖道谢、简单观点或生活常识回复（如晚饭吃啥、接梗安慰），不需要联网查最新游戏数据/市集/维基、不需要识图长文分析、不需要写脚本或操作本机",
+                "agy_task": "需要外部深度执行代理（agy）处理的任务：查 PoE2 维基/市集物价/装备技能机制/POB/蓝贴/赛季开荒攻略、长图或英文截图翻译总结、联网查实时资料、写代码脚本或复杂技术分析",
+                "hermes_native": "需要机器人本体（Hermes）直接管理的事务（通常由主人/管理员发起）：设置定时提醒/cron、查询或写入机器人长期记忆、群管配置、查看宿主机状态/磁盘/日志/服务",
+            },
+        }
+
     def _rel_seq_questions(
         self,
         candidates: list[WindowEntry],
@@ -669,6 +722,7 @@ class ProactiveJudge:
                 "criteria": f"「{bot_names}」应该回复最新消息",
             },
             "intent": self._intent_question(),
+            "route": self._route_question(),
         }
         if len(undelivered_slice) > 1:
             latest_seq = undelivered_slice[-1].seq
@@ -705,6 +759,7 @@ class ProactiveJudge:
                 "criteria": relation_criteria,
             },
             "intent": self._intent_question(),
+            "route": self._route_question(),
         }
         if rel_candidates:
             qs.update(self._rel_seq_questions(rel_candidates, target_desc="最新收到的消息"))
@@ -829,6 +884,8 @@ class ProactiveJudge:
 
         delivered_slice = self._slice_delivered(delivered_entries)
         undelivered_slice = self._slice_undelivered(undelivered_entries)
+        latest_text = undelivered_slice[-1].content if undelivered_slice else ""
+        force_agy = _has_agy_prefix(latest_text)
         state = self._build_idle_state(delivered_slice, undelivered_slice)
         questions = self._build_idle_questions(undelivered_slice)
 
@@ -841,6 +898,8 @@ class ProactiveJudge:
                 reason="judge_degraded",
                 skipped_reason="judge_degraded",
                 degraded=True,
+                route="agy_task" if force_agy else "quick_chat",
+                route_confidence=1.0 if force_agy else 0.0,
             )
 
         jm = self.config.judge_model
@@ -849,6 +908,11 @@ class ProactiveJudge:
         )
         should_reply_prob = _extract_noul(answers, "should_reply", 0.0)
         intent, _ = _extract_choice(answers, "intent", ("chat", "task"), "chat")
+        route, route_conf = _extract_choice(answers, "route", _ROUTE_CHOICES, "quick_chat")
+        if force_agy:
+            route = "agy_task"
+            route_conf = 1.0
+            intent = "task"
 
         score = max(0, min(100, round(should_reply_prob * 100)))
         boosted = False
@@ -865,7 +929,7 @@ class ProactiveJudge:
 
         reason = (
             f"addr={addressed_to}({addr_conf:.2f}) p={should_reply_prob:.2f}"
-            f"{' [bot_floor]' if boosted else ''} int={intent}"
+            f"{' [bot_floor]' if boosted else ''} int={intent} route={route}({route_conf:.2f})"
         )
         should_reply = score >= threshold
         if should_reply:
@@ -882,6 +946,8 @@ class ProactiveJudge:
             intent=intent,
             addressed_to=addressed_to,
             degraded=False,
+            route=route,
+            route_confidence=route_conf,
         )
 
     async def evaluate_while_busy(
@@ -910,6 +976,16 @@ class ProactiveJudge:
         else:
             rel_candidates = []
 
+        if isinstance(current_msg, WindowEntry):
+            latest_text = current_msg.content
+        elif isinstance(current_msg, str):
+            latest_text = current_msg
+        elif undelivered_slice:
+            latest_text = undelivered_slice[-1].content
+        else:
+            latest_text = ""
+        force_agy = _has_agy_prefix(latest_text)
+
         state = self._build_busy_state(
             active_turn,
             delivered_slice,
@@ -932,6 +1008,8 @@ class ProactiveJudge:
                     relevant_seqs=self._fallback_recent_seqs(rel_candidates, now=ts),
                     reason="judge_degraded: busy_mention_queue",
                     degraded=True,
+                    route="agy_task" if force_agy else "quick_chat",
+                    route_confidence=1.0 if force_agy else 0.0,
                 )
             self.mark_pending_recheck(group_id)
             return BusyRelationDecision(
@@ -941,12 +1019,19 @@ class ProactiveJudge:
                 relevant_seqs=None,
                 reason="judge_degraded: busy_non_mention_defer",
                 degraded=True,
+                route="agy_task" if force_agy else "quick_chat",
+                route_confidence=1.0 if force_agy else 0.0,
             )
 
         allowed_relations = ("followup", "new_topic") if is_direct_mention else ("followup", "new_topic", "ignore")
         default_relation = "new_topic" if is_direct_mention else "ignore"
         relation, rel_conf = _extract_choice(answers, "relation", allowed_relations, default_relation)
         intent, _ = _extract_choice(answers, "intent", ("chat", "task"), "task" if is_direct_mention else "chat")
+        route, route_conf = _extract_choice(answers, "route", _ROUTE_CHOICES, "quick_chat")
+        if force_agy:
+            route = "agy_task"
+            route_conf = 1.0
+            intent = "task"
 
         jm = self.config.judge_model
         relevant_seqs: list[int] = [
@@ -957,8 +1042,10 @@ class ProactiveJudge:
             confidence=rel_conf,
             intent=intent,
             relevant_seqs=relevant_seqs,
-            reason=f"rel={relation}({rel_conf:.2f}) int={intent}",
+            reason=f"rel={relation}({rel_conf:.2f}) int={intent} route={route}({route_conf:.2f})",
             degraded=False,
+            route=route,
+            route_confidence=route_conf,
         )
 
     @staticmethod
@@ -972,6 +1059,65 @@ class ProactiveJudge:
         ts_now = time.time() if now is None else float(now)
         recent = [e.seq for e in undelivered_prior if (ts_now - e.ts) <= max_age_seconds]
         return recent[-max_count:]
+
+    async def classify_for_dispatch(
+        self,
+        group_id: str,
+        delivered_entries: list[WindowEntry],
+        undelivered_prior: list[WindowEntry],
+        current_speaker: str,
+        current_text: str,
+        *,
+        timeout: Optional[float] = None,
+        now: Optional[float] = None,
+    ) -> RouteDecision:
+        """Classify ``intent``, 3-way ``route``, and ``relevant_seqs`` in a single SystemOne call."""
+        force_agy = _has_agy_prefix(current_text)
+        if force_agy and not undelivered_prior:
+            return RouteDecision(
+                intent="task",
+                route="agy_task",
+                route_confidence=1.0,
+                relevant_seqs=[],
+                degraded=False,
+            )
+
+        delivered_slice = self._slice_delivered(delivered_entries)
+        prior_slice = self._slice_undelivered(undelivered_prior)
+        state = self._build_filter_state(delivered_slice, prior_slice, current_speaker, current_text)
+        questions: dict[str, Any] = {
+            "intent": self._intent_question(),
+            "route": self._route_question(),
+        }
+        if prior_slice:
+            questions.update(self._rel_seq_questions(prior_slice, target_desc="当前消息"))
+
+        answers = await self._post_systemone(state, questions, timeout=timeout, now=now)
+        if answers is None:
+            return RouteDecision(
+                intent="task",
+                route="agy_task" if force_agy else "quick_chat",
+                route_confidence=1.0 if force_agy else 0.0,
+                relevant_seqs=self._fallback_recent_seqs(undelivered_prior, now=now) if undelivered_prior else [],
+                degraded=True,
+            )
+
+        intent, _ = _extract_choice(answers, "intent", ("chat", "task"), "task")
+        route, route_conf = _extract_choice(answers, "route", _ROUTE_CHOICES, "quick_chat")
+        if force_agy:
+            route = "agy_task"
+            route_conf = 1.0
+            intent = "task"
+
+        threshold = self.config.judge_model.rel_seq_threshold
+        selected = [e.seq for e in prior_slice if _extract_noul(answers, f"rel_{e.seq}", 0.0) >= threshold]
+        return RouteDecision(
+            intent=intent,
+            route=route,
+            route_confidence=route_conf,
+            relevant_seqs=selected,
+            degraded=False,
+        )
 
     async def classify_intent(
         self,

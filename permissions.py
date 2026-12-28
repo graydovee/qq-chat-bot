@@ -26,6 +26,7 @@ import shlex
 import subprocess
 import tempfile
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -326,6 +327,29 @@ class PermissionManager:
                 self._active_group_speaker[group_id] = uid
             if session_id:
                 self._session_context[str(session_id)] = (group_id, frozenset(actors), False)
+                if len(self._session_context) > 1024:
+                    self._session_context.pop(next(iter(self._session_context)))
+
+    def restore_turn_actors(
+        self,
+        group_id: str,
+        actors: Iterable[str],
+        *,
+        session_id: Optional[str] = None,
+    ) -> None:
+        """Restore the full participating actor set for a restart-recovered turn.
+
+        Preserves exact least-privilege intersection across restarts so a mixed-actor
+        turn (e.g. owner + ordinary member) NEVER escalates to host privileges on replay.
+        """
+        if not group_id:
+            return
+        clean = {str(a).strip() for a in actors if str(a or "").strip()}
+        with self._lock:
+            self._active_group_actors[group_id] = clean
+            self._active_group_speaker[group_id] = next(iter(sorted(clean)), "")
+            if session_id:
+                self._session_context[str(session_id)] = (group_id, frozenset(clean), False)
                 if len(self._session_context) > 1024:
                     self._session_context.pop(next(iter(self._session_context)))
 

@@ -48,6 +48,7 @@ JudgeDecision = pj_mod.JudgeDecision
 JudgeModelConfig = pj_mod.JudgeModelConfig
 ProactiveConfig = pj_mod.ProactiveConfig
 ProactiveJudge = pj_mod.ProactiveJudge
+RouteDecision = pj_mod.RouteDecision
 
 
 def _make_entry(
@@ -106,6 +107,14 @@ def test_config_from_dict_defaults_and_overrides():
     assert cfg.max_undelivered_messages == 15
     assert cfg.busy_debounce_seconds == 3.0
     assert cfg.queue_ack_text == "收到，手上任务做完回你"
+    assert cfg.recovery_enabled is True
+    assert cfg.recovery_max_age_seconds == 600.0
+    assert cfg.recovery_startup_delay_seconds == 5.0
+    assert cfg.recovery_max_attempts == 1
+    assert cfg.direct_agy_enabled is True
+    assert cfg.direct_agy_polish_with_main is True
+    assert cfg.direct_agy_timeout_seconds == 600.0
+    assert cfg.direct_agy_admin_use_host is False
 
     cfg2 = ProactiveConfig.from_dict(
         {
@@ -115,6 +124,14 @@ def test_config_from_dict_defaults_and_overrides():
             "max_delivered_messages": 10,
             "max_undelivered_messages": 12,
             "queue_ack_text": "",
+            "recovery_enabled": False,
+            "recovery_max_age_seconds": 300.0,
+            "recovery_startup_delay_seconds": 2.5,
+            "recovery_max_attempts": 2,
+            "direct_agy_enabled": False,
+            "direct_agy_polish_with_main": False,
+            "direct_agy_timeout_seconds": 300.0,
+            "direct_agy_admin_use_host": True,
             "judge_model": {
                 "base_url": "https://example.test/v1/systemone",
                 "model": "jev-1.16",
@@ -127,6 +144,14 @@ def test_config_from_dict_defaults_and_overrides():
     assert cfg2.busy_debounce_seconds == 2.5
     assert cfg2.max_delivered_messages == 10
     assert cfg2.max_undelivered_messages == 12
+    assert cfg2.recovery_enabled is False
+    assert cfg2.recovery_max_age_seconds == 300.0
+    assert cfg2.recovery_startup_delay_seconds == 2.5
+    assert cfg2.recovery_max_attempts == 2
+    assert cfg2.direct_agy_enabled is False
+    assert cfg2.direct_agy_polish_with_main is False
+    assert cfg2.direct_agy_timeout_seconds == 300.0
+    assert cfg2.direct_agy_admin_use_host is True
     assert cfg2.judge_model.systemone_url == "https://example.test/v1/systemone"
     assert cfg2.judge_model.proxy == "http://127.0.0.1:8118"
     assert cfg2.judge_model.bot_addressed_floor_score == 85
@@ -149,6 +174,7 @@ def test_evaluate_idle_systemone_and_bot_floor_boost():
                     "addressed_to": {"type": "choice", "choice": "bot", "confidence": 0.85},
                     "should_reply": {"type": "noul", "noul": 0.25},
                     "intent": {"type": "choice", "choice": "chat", "confidence": 0.92},
+                    "route": {"type": "choice", "choice": "quick_chat", "confidence": 0.96},
                     "rel_1": {"type": "noul", "noul": 0.12},
                     "rel_2": {"type": "noul", "noul": 0.88},
                 },
@@ -169,6 +195,8 @@ def test_evaluate_idle_systemone_and_bot_floor_boost():
         assert dec.score == 80  # boosted from 25 -> 80 because addressed_to=bot conf=0.85 >= 0.70
         assert dec.addressed_to == "bot"
         assert dec.intent == "chat"
+        assert dec.route == "quick_chat"
+        assert dec.route_confidence == 0.96
         assert dec.relevant_seqs == [2]
         assert dec.degraded is False
         assert "[bot_floor]" in dec.reason
@@ -176,6 +204,7 @@ def test_evaluate_idle_systemone_and_bot_floor_boost():
             "addressed_to",
             "should_reply",
             "intent",
+            "route",
             "rel_1",
             "rel_2",
         }
@@ -418,6 +447,14 @@ def test_config_from_dict_accepts_frozen_mapping_proxy_and_tuples():
             "heat": 55,
             "bot_names": ("小诗", "Xiaoshi"),
             "queue_ack_text": "稍等回你",
+            "recovery_enabled": False,
+            "recovery_max_age_seconds": 900.0,
+            "recovery_startup_delay_seconds": 8.0,
+            "recovery_max_attempts": 3,
+            "direct_agy_enabled": False,
+            "direct_agy_polish_with_main": False,
+            "direct_agy_timeout_seconds": 420.0,
+            "direct_agy_admin_use_host": True,
             "vision_model": types.MappingProxyType({"model": "glm-5.3-flash", "tags": ("a", "b")}),
             "judge_model": types.MappingProxyType(
                 {
@@ -449,4 +486,105 @@ def test_config_from_dict_accepts_frozen_mapping_proxy_and_tuples():
     assert cfg.groups["G_FROZEN"].heat == 65
     assert cfg.max_delivered_messages == 12
     assert cfg.max_undelivered_messages == 15
+    assert cfg.recovery_enabled is False
+    assert cfg.recovery_max_age_seconds == 900.0
+    assert cfg.recovery_startup_delay_seconds == 8.0
+    assert cfg.recovery_max_attempts == 3
+    assert cfg.direct_agy_enabled is False
+    assert cfg.direct_agy_polish_with_main is False
+    assert cfg.direct_agy_timeout_seconds == 420.0
+    assert cfg.direct_agy_admin_use_host is True
+
+
+def test_classify_for_dispatch_three_way_routes_and_agy_prefix_and_degradation():
+    calls: list[dict[str, Any]] = []
+    mode = {"route": "agy_task", "intent": "task", "status": 200}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if mode["status"] != 200:
+            return httpx.Response(mode["status"], text="boom")
+        ans: dict[str, Any] = {
+            "intent": {"type": "choice", "choice": mode["intent"], "confidence": 0.95},
+            "route": {"type": "choice", "choice": mode["route"], "confidence": 0.97},
+        }
+        if "rel_5" in body["questions"]:
+            ans["rel_5"] = {"type": "noul", "noul": 0.85}
+            ans["rel_6"] = {"type": "noul", "noul": 0.10}
+        return httpx.Response(200, json={"answers": ans})
+
+    async def _run():
+        client = _make_mock_client(handler)
+        judge = ProactiveJudge(_base_config(), http_client=client)
+        prior = [
+            _make_entry(5, "PoE2 0.4.0 霜焰蓝贴改动", ts=1950.0),
+            _make_entry(6, "今晚吃海底捞", ts=1980.0),
+        ]
+
+        # 1) agy_task with rel_seq in single SystemOne call
+        r1 = await judge.classify_for_dispatch("G1", [], prior, "Owner", "帮我算算加强还是削弱", now=2000.0)
+        assert isinstance(r1, RouteDecision)
+        assert r1.route == "agy_task"
+        assert r1.route_confidence == 0.97
+        assert r1.intent == "task"
+        assert r1.relevant_seqs == [5]
+        assert r1.degraded is False
+        assert set(calls[0]["questions"].keys()) == {"intent", "route", "rel_5", "rel_6"}
+        assert set(calls[0]["questions"]["route"]["criteria"].keys()) == {
+            "quick_chat",
+            "agy_task",
+            "hermes_native",
+        }
+
+        # 2) hermes_native
+        mode.update({"route": "hermes_native", "intent": "task"})
+        r2 = await judge.classify_for_dispatch("G1", [], [], "Owner", "帮我设明天9点提醒", now=2001.0)
+        assert r2.route == "hermes_native"
+        assert r2.route_confidence == 0.97
+        assert r2.relevant_seqs == []
+
+        # 3) quick_chat
+        mode.update({"route": "quick_chat", "intent": "chat"})
+        r3 = await judge.classify_for_dispatch("G1", [], [], "Carol", "今晚吃啥好呀", now=2002.0)
+        assert r3.route == "quick_chat"
+        assert r3.intent == "chat"
+
+        # 4) Explicit /agy prefix with no prior -> zero HTTP call, forces agy_task
+        prev_calls = len(calls)
+        r4 = await judge.classify_for_dispatch("G1", [], [], "Bob", "/agy 查猎首价格", now=2003.0)
+        assert len(calls) == prev_calls
+        assert r4.route == "agy_task"
+        assert r4.route_confidence == 1.0
+        assert r4.intent == "task"
+        assert r4.degraded is False
+
+        # 5) SystemOne degradation -> normal @ defaults to quick_chat; /agy prefix still forces agy_task
+        mode["status"] = 500
+        r5 = await judge.classify_for_dispatch("G1", [], prior, "Bob", "帮我查猎首", now=2004.0)
+        assert r5.degraded is True
+        assert r5.route == "quick_chat"
+        assert r5.route_confidence == 0.0
+        assert r5.relevant_seqs == [5, 6]
+
+        r6 = await judge.classify_for_dispatch("G1", [], prior, "Bob", "/agy 帮我查猎首", now=2005.0)
+        assert r6.degraded is True
+        assert r6.route == "agy_task"
+        assert r6.route_confidence == 1.0
+        assert r6.relevant_seqs == [5, 6]
+
+        # 6) Busy evaluate_while_busy also parses route and honors /agy prefix on degradation
+        active = ActiveTurnContext("t1", "G1", "m1", "U1", "Owner", "查天气", intent="task", started_at=1990.0)
+        b_deg = await judge.evaluate_while_busy(
+            "G1", active, [], prior, is_direct_mention=True, current_msg="/agy 查镜子价格", now=2006.0
+        )
+        assert b_deg.degraded is True
+        assert b_deg.relation == "new_topic"
+        assert b_deg.route == "agy_task"
+        assert b_deg.route_confidence == 1.0
+
+        await client.aclose()
+
+    asyncio.run(_run())
+
 

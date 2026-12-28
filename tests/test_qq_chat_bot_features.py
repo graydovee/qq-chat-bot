@@ -48,6 +48,8 @@ pj_mod = _load_pkg_module("proactive_judge")
 perm_mod = _load_pkg_module("permissions")
 hum_mod = _load_pkg_module("humanize")
 img_mod = _load_pkg_module("image_describer")
+agent_runner_mod = _load_pkg_module("agent_runner")
+agy_mod = _load_pkg_module("agy_runner")
 tools_mod = _load_pkg_module("tools")
 adapter_mod = _load_pkg_module("adapter")
 
@@ -57,7 +59,17 @@ ProactiveConfig = pj_mod.ProactiveConfig
 ProactiveJudge = pj_mod.ProactiveJudge
 ActiveTurnContext = pj_mod.ActiveTurnContext
 BusyRelationDecision = pj_mod.BusyRelationDecision
+RouteDecision = pj_mod.RouteDecision
 heat_to_threshold = pj_mod.heat_to_threshold
+AgentRunResult = agent_runner_mod.AgentRunResult
+ExternalAgentRunner = agent_runner_mod.ExternalAgentRunner
+WarmSessionRecord = agent_runner_mod.WarmSessionRecord
+register_agent_runner = agent_runner_mod.register_agent_runner
+unregister_agent_runner = agent_runner_mod.unregister_agent_runner
+create_agent_runner = agent_runner_mod.create_agent_runner
+AgyAgentRunner = agy_mod.AgyAgentRunner
+AgyRunner = agy_mod.AgyRunner
+AgyRunResult = agy_mod.AgyRunResult
 PermissionManager = perm_mod.PermissionManager
 extract_member_key = perm_mod.extract_member_key
 split_chat_reply = hum_mod.split_chat_reply
@@ -312,7 +324,7 @@ def _make_transport(tmp_path: Path, *, proactive_extra: dict | None = None) -> t
 
     transport._dispatch = fake_dispatch
     transport._running = True
-    transport._ws = types.SimpleNamespace(closed=False)
+    transport._ws = types.SimpleNamespace(closed=False, close=mock.AsyncMock())
     transport._send_group_text = fake_send_group_text  # type: ignore[method-assign]
     return transport, dispatched, sent_texts
 
@@ -541,6 +553,252 @@ class TestQQTransportBusyRouting:
         asyncio.run(_run())
 
 
+# ── Restart Recovery tests ──
+
+
+class TestRestartRecovery:
+    def test_shutdown_or_cancelled_preserves_recovery_and_never_drains_queue(self, tmp_path):
+        transport, dispatched, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0}
+        )
+
+        async def _run():
+            await transport._handle_group_message(
+                {"group_openid": "G1"}, "m1", "<@!1900000001> 查一下3孔符文",
+                {"member_openid": "OWNER_000001"}, "2026-12-28T14:04:27Z",
+            )
+            transport.proactive_judge.evaluate_while_busy = mock.AsyncMock(
+                return_value=BusyRelationDecision(
+                    relation="new_topic", confidence=0.95, intent="task", relevant_seqs=[], reason="新话题"
+                )
+            )
+            await transport._handle_group_message(
+                {"group_openid": "G1"}, "m2", "<@!1900000001> 珠宝怎么查颜色",
+                {"member_openid": "MEMBER_000002"}, "2026-12-28T14:04:39Z",
+            )
+            assert len(dispatched) == 1
+
+            # Simulate SIGTERM/cancelled finish during shutdown: MUST NOT drain queued m2!
+            await transport.processing_finished("G1", "m1", "cancelled")
+            assert len(dispatched) == 1
+            assert transport._recovery_path.exists()
+            saved = json.loads(transport._recovery_path.read_text(encoding="utf-8"))
+            assert saved["groups"]["G1"]["active_turn"]["msg_id"] == "m1"
+            assert saved["groups"]["G1"]["active_turn"]["reply_delivered"] is False
+            assert len(saved["groups"]["G1"]["queued_turns"]) == 1
+            assert saved["groups"]["G1"]["queued_turns"][0]["msg_id"] == "m2"
+
+            # disconnect() also preserves state on disk
+            await transport.disconnect()
+            assert transport._shutting_down is True
+            saved2 = json.loads(transport._recovery_path.read_text(encoding="utf-8"))
+            assert saved2["groups"]["G1"]["active_turn"]["msg_id"] == "m1"
+            assert len(saved2["groups"]["G1"]["queued_turns"]) == 1
+
+        asyncio.run(_run())
+
+    def test_hard_crash_recovery_replays_active_then_queued_in_fifo_order(self, tmp_path):
+        """Simulate power loss / SIGKILL (no disconnect, no processing_finished): new transport
+        replays interrupted active_turn first, then automatically drains queued_turns FIFO."""
+        t1, dispatched1, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0}
+        )
+
+        async def _phase1_crash():
+            await t1._handle_group_message(
+                {"group_openid": "G1"}, "m1", "<@!1900000001> 主任务问题",
+                {"member_openid": "OWNER_000001"}, "2026-12-28T14:04:27Z",
+            )
+            t1.proactive_judge.evaluate_while_busy = mock.AsyncMock(
+                return_value=BusyRelationDecision(
+                    relation="new_topic", confidence=0.95, intent="task", relevant_seqs=[], reason="新话题"
+                )
+            )
+            await t1._handle_group_message(
+                {"group_openid": "G1"}, "m2", "<@!1900000001> 排队问题A",
+                {"member_openid": "MEMBER_000002"}, "2026-12-28T14:04:39Z",
+            )
+            assert len(dispatched1) == 1
+            # Process abruptly dies here — no disconnect(), no processing_finished()!
+
+        asyncio.run(_phase1_crash())
+
+        # New transport instance boots against the same data_dir
+        t2, dispatched2, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0}
+        )
+
+        async def _phase2_recover():
+            count = await t2._run_startup_recovery()
+            assert count == 1
+            assert len(dispatched2) == 1
+            assert "[系统恢复]" in dispatched2[0].text
+            assert "主任务问题" in dispatched2[0].text
+            # Queued turn still waiting behind the recovered active turn
+            assert len(t2._queued_group_turns["G1"]) == 1
+
+            # Recovered active turn finishes -> automatically drains queued turn m2!
+            await t2.processing_finished("G1", "m1", "success")
+            assert len(dispatched2) == 2
+            assert "排队问题A" in dispatched2[1].text
+            assert "G1" not in t2._queued_group_turns
+
+            # Queued turn finishes -> recovery file now clean for G1
+            await t2.processing_finished("G1", "m2", "success")
+            saved = json.loads(t2._recovery_path.read_text(encoding="utf-8"))
+            assert "G1" not in saved["groups"]
+
+        asyncio.run(_phase2_recover())
+
+    def test_reply_delivered_idempotent_skip_and_shutdown_notice_ignored(self, tmp_path):
+        """Shutdown notices must NOT mark reply_delivered=True; genuine replies DO mark
+        reply_delivered=True so a restart after delivery will NOT duplicate-send."""
+        t1, _, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0}
+        )
+
+        async def _run():
+            await t1._handle_group_message(
+                {"group_openid": "G1"}, "m1", "<@!1900000001> 查下词缀",
+                {"member_openid": "OWNER_000001"}, "2026-12-28T14:04:27Z",
+            )
+            # Shutdown notice must NOT mark reply_delivered=True
+            t1._on_group_reply_delivered(
+                "G1", "Gateway shutting down: this turn was interrupted and will not be run again."
+            )
+            assert t1._active_turn_meta["G1"]["reply_delivered"] is False
+
+            # Progress ping must NOT mark reply_delivered=True
+            t1._on_group_reply_delivered("G1", "⏳ Working — 1 min...")
+            assert t1._active_turn_meta["G1"]["reply_delivered"] is False
+
+            # Genuine business reply marks reply_delivered=True and persists
+            t1._on_group_reply_delivered("G1", "查到了，这条词缀最高是 24%。")
+            assert t1._active_turn_meta["G1"]["reply_delivered"] is True
+
+        asyncio.run(_run())
+
+        # Restart after reply was already delivered -> MUST NOT replay!
+        t2, dispatched2, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0}
+        )
+        count = asyncio.run(t2._run_startup_recovery())
+        assert count == 0
+        assert len(dispatched2) == 0
+
+    def test_recovery_drops_stale_entries_past_max_age(self, tmp_path):
+        t1, _, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0, "recovery_max_age_seconds": 600.0}
+        )
+
+        async def _seed():
+            await t1._handle_group_message(
+                {"group_openid": "G1"}, "m1", "<@!1900000001> 很久以前的问题",
+                {"member_openid": "OWNER_000001"}, "2026-12-28T10:00:00Z",
+            )
+
+        asyncio.run(_seed())
+
+        # Boot 20 minutes later (> 600s max_age) -> stale entry discarded
+        t2, dispatched2, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0, "recovery_max_age_seconds": 600.0}
+        )
+        future_now = t1._active_turns["G1"].started_at + 1200.0
+        count = asyncio.run(t2._run_startup_recovery(now=future_now))
+        assert count == 0
+        assert len(dispatched2) == 0
+
+    def test_recovery_respects_max_attempts_preventing_infinite_loop(self, tmp_path):
+        t1, _, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0, "recovery_max_attempts": 1}
+        )
+
+        async def _seed():
+            await t1._handle_group_message(
+                {"group_openid": "G1"}, "m1", "<@!1900000001> 会触发崩溃的任务",
+                {"member_openid": "OWNER_000001"}, "2026-12-28T14:04:27Z",
+            )
+
+        asyncio.run(_seed())
+
+        # Boot #1: replays once (resume_attempts becomes 1 on disk BEFORE dispatch), then crashes again
+        t2, dispatched2, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0, "recovery_max_attempts": 1}
+        )
+        assert asyncio.run(t2._run_startup_recovery()) == 1
+        assert len(dispatched2) == 1
+
+        # Boot #2: resume_attempts == 1 >= max_attempts(1) -> MUST NOT replay again!
+        t3, dispatched3, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0, "recovery_max_attempts": 1}
+        )
+        assert asyncio.run(t3._run_startup_recovery()) == 0
+        assert len(dispatched3) == 0
+
+    def test_recovery_restores_least_privilege_turn_actors_and_user_stop_keeps_queue(self, tmp_path):
+        """1. Mixed-actor turn (owner + ordinary member) recovered after restart MUST stay sandboxed.
+        2. User /stop clears active recovery record while preserving other members' queued turns."""
+        t1, _, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0}
+        )
+
+        async def _seed_mixed():
+            # Owner starts turn -> ordinary member joins via followup -> mixed actors persisted
+            await t1._handle_group_message(
+                {"group_openid": "G1"}, "m1", "<@!1900000001> 查服务器",
+                {"member_openid": "OWNER_000001"}, "2026-12-28T14:04:27Z",
+            )
+            t1.proactive_judge.evaluate_while_busy = mock.AsyncMock(
+                return_value=BusyRelationDecision(
+                    relation="followup", confidence=0.97, intent="task", relevant_seqs=[], reason="补充"
+                )
+            )
+            await t1._handle_group_message(
+                {"group_openid": "G1"}, "m2", "<@!1900000001> 顺便看下内存",
+                {"member_openid": "MEMBER_000002"}, "2026-12-28T14:04:30Z",
+            )
+
+        asyncio.run(_seed_mixed())
+
+        # Restart and recover -> turn_actors MUST contain both owner and member -> sandboxed!
+        t2, dispatched2, _ = _make_transport(
+            tmp_path, proactive_extra={"recovery_startup_delay_seconds": 0.0}
+        )
+        assert asyncio.run(t2._run_startup_recovery()) == 1
+        assert len(dispatched2) == 1
+        actors = t2.permissions.get_turn_actors("G1")
+        assert actors == frozenset({"OWNER_000001", "MEMBER_000002"})
+        assert t2.permissions.effective_actors_are_admin("G1", actors) is False
+
+        # Enqueue another member's turn, then user sends /stop -> active cleared, queue kept & drained!
+        async def _test_user_stop():
+            t2.proactive_judge.evaluate_while_busy = mock.AsyncMock(
+                return_value=BusyRelationDecision(
+                    relation="new_topic", confidence=0.95, intent="chat", relevant_seqs=[], reason="新话题"
+                )
+            )
+            await t2._handle_group_message(
+                {"group_openid": "G1"}, "m3", "<@!1900000001> 晚饭吃啥",
+                {"member_openid": "MEMBER_000003"}, "2026-12-28T14:05:00Z",
+            )
+            assert len(t2._queued_group_turns["G1"]) == 1
+
+            # User sends /stop -> clears active recovery, keeps queue, marks user_stopped
+            await t2._handle_group_message(
+                {"group_openid": "G1"}, "m4", "<@!1900000001> /stop",
+                {"member_openid": "OWNER_000001"}, "2026-12-28T14:05:02Z",
+            )
+            saved = json.loads(t2._recovery_path.read_text(encoding="utf-8"))
+            assert "active_turn" not in saved["groups"]["G1"]
+            assert len(saved["groups"]["G1"]["queued_turns"]) == 1
+
+            # Hermes finishes the stopped turn with outcome="cancelled" -> since user_stopped, drains m3!
+            await t2.processing_finished("G1", "m1", "cancelled")
+            assert any("晚饭吃啥" in ev.text for ev in dispatched2)
+
+        asyncio.run(_test_user_stop())
+
+
 # ── Humanize & ImageDescriber tests ──
 
 
@@ -618,3 +876,476 @@ class TestHermesSdkIntegration:
                 assert any(g["group_id"] == "G1" for g in data["groups"])
         finally:
             tools_mod.transports.unregister(transport, profile="default")
+
+
+# ── Direct AGY Runner, llm_request middleware, and 3-way dispatch tests ──
+
+
+class TestDirectAgyAndMiddleware:
+    def test_static_capability_summary_in_channel_prompt(self):
+        prompt = adapter_mod._QQ_GROUP_CHANNEL_PROMPT
+        assert isinstance(prompt, str)
+        for kw in ("闲聊", "PoE2", "看图翻译", "写脚本", "定时提醒", "本机运维"):
+            assert kw in prompt
+        # Must never leak internal routing or tool-stripping mechanics
+        for forbidden in ("AGY", "turn_tool_mode", "tools=None", "quick_chat", "hermes_native"):
+            assert forbidden not in prompt
+
+    def test_llm_request_middleware_strips_tools_on_none_and_keeps_full_for_admin(self, tmp_path):
+        from types import MappingProxyType
+
+        transport, _, _ = _make_transport(tmp_path)
+        tools_mod.transports.register(transport, profile="default")
+
+        class _FakeOrigin:
+            platform = "qqbot"
+            chat_type = "group"
+            chat_id = "G1"
+
+        class _FakeSession:
+            session_id = "sess_g1"
+            session_key = "agent:main:qqbot:group:G1"
+            origin = _FakeOrigin()
+
+        class _FakeCtx:
+            session = _FakeSession()
+            services = None
+
+        class _FakeModelReq:
+            session_id = "sess_g1"
+            request = MappingProxyType({
+                "model": "gpt-6.3-astra",
+                "messages": (MappingProxyType({"role": "user", "content": "hi"}),),
+                "tools": (MappingProxyType({"type": "function", "function": MappingProxyType({"name": "terminal"})}),),
+                "tool_choice": "auto",
+                "parallel_tool_calls": True,
+            })
+
+        class _FakeToolEvent:
+            session_id = "sess_g1"
+            tool_name = "web_search"
+            args = {"query": "test"}
+
+        try:
+            # 1) turn_tool_mode == "none" -> ReplaceRequest strips tools + EffortEdit(low), tool.before_call blocks
+            transport.permissions.reset_turn_actors("G1", "OWNER_000001", session_id="sess_g1")
+            transport.set_turn_tool_mode("G1", "none")
+            res = tools_mod._on_llm_request(_FakeCtx(), _FakeModelReq())
+            assert res is not None
+            assert "tools" not in res.request
+            assert "tool_choice" not in res.request
+            assert "parallel_tool_calls" not in res.request
+            assert res.request["model"] == "gpt-6.3-astra"
+            assert res.reasoning is not None and res.reasoning.effort == "low"
+
+            blk = tools_mod._on_tool_before_call(_FakeCtx(), _FakeToolEvent())
+            assert blk is not None and "禁止调用工具" in blk.message
+
+            # 2) turn_tool_mode == "full" + pure admin -> middleware abstains (None), tools preserved
+            transport.set_turn_tool_mode("G1", "full")
+            assert tools_mod._on_llm_request(_FakeCtx(), _FakeModelReq()) is None
+
+            # 3) turn_tool_mode == "full" + ordinary member -> least-privilege guard still strips tools!
+            transport.permissions.reset_turn_actors("G1", "MEMBER_000002", session_id="sess_g1")
+            res_non_admin = tools_mod._on_llm_request(_FakeCtx(), _FakeModelReq())
+            assert res_non_admin is not None and "tools" not in res_non_admin.request
+
+            # 4) turn.end cleans up turn_tool_mode
+            transport.set_turn_tool_mode("G1", "none")
+            tools_mod._on_turn_end(_FakeCtx(), _FakeToolEvent())
+            assert transport.get_turn_tool_mode("G1") == "full"
+        finally:
+            tools_mod.transports.unregister(transport, profile="default")
+
+    def test_agy_runner_command_selection_prompt_json_and_cancel(self, tmp_path):
+        runner = AgyRunner(
+            sandbox_bridge_cmd="/home/ubuntu/.local/bin/qq-agy-exec",
+            host_cmd="/home/ubuntu/.local/bin/agy-run",
+            default_timeout_seconds=120.0,
+        )
+        # Sandbox vs host selection
+        assert runner.select_command(is_pure_admin=False, admin_use_host=False).endswith("qq-agy-exec")
+        assert runner.select_command(is_pure_admin=False, admin_use_host=True).endswith("qq-agy-exec")
+        assert runner.select_command(is_pure_admin=True, admin_use_host=False).endswith("qq-agy-exec")
+        assert runner.select_command(is_pure_admin=True, admin_use_host=True).endswith("agy-run")
+
+        # Prompt with prior context + cached image paths
+        prompt = runner.build_prompt(
+            "帮我看看这张装备图值多少钱",
+            speaker_label="群友A [id:000002]",
+            prior_context="[12:00] 群友A: 刚爆了一把武器",
+            image_paths=["/tmp/cache/gear1.png"],
+        )
+        assert "刚爆了一把武器" in prompt
+        assert "帮我看看这张装备图值多少钱" in prompt
+        assert "/tmp/cache/gear1.png" in prompt
+
+        # JSON output parsing (including noisy log prefix) + conversation_id caching
+        cid = "11111111-2222-3333-4444-555555555555"
+        parsed = runner.parse_output(
+            f"[sandbox] starting\n{json.dumps({'result': '当前市价约 35 神圣石', 'conversation_id': cid})}\n",
+            "",
+            0,
+        )
+        assert parsed.ok is True
+        assert parsed.text == "当前市价约 35 神圣石"
+        assert parsed.conversation_id == cid
+
+        # Async subprocess run, -r resume on followup, and cancel(group_id)
+        captured_argvs: list[tuple[str, ...]] = []
+
+        class _FakeProc:
+            def __init__(self, stdout_data: bytes, delay: float = 0.0):
+                self._stdout = stdout_data
+                self._delay = delay
+                self.returncode = None
+                self.terminated = False
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = -15
+
+            def kill(self):
+                self.terminated = True
+                self.returncode = -9
+
+            async def wait(self):
+                return self.returncode
+
+            async def communicate(self):
+                if self._delay > 0:
+                    await asyncio.sleep(self._delay)
+                if self.returncode is None:
+                    self.returncode = 0
+                return self._stdout, b""
+
+        async def _run():
+            proc1 = _FakeProc(json.dumps({"result": "第一轮核实结果", "conversation_id": cid}).encode("utf-8"))
+            proc2 = _FakeProc(json.dumps({"result": "追问核实结果", "conversation_id": cid}).encode("utf-8"))
+            proc3 = _FakeProc(b"", delay=2.0)
+            procs = iter([proc1, proc2, proc3])
+
+            async def fake_exec(*argv, **kwargs):
+                captured_argvs.append(argv)
+                return next(procs)
+
+            with mock.patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+                r1 = await runner.run("G1", "查猎首价格", is_pure_admin=False, resume=False)
+                assert r1.ok is True and r1.text == "第一轮核实结果"
+                assert "-r" not in captured_argvs[0]
+                assert runner.get_cached_conversation_id("G1") == cid
+
+                r2 = await runner.run("G1", "顺便查下瓦尔过的", is_pure_admin=False, resume=True)
+                assert r2.ok is True and r2.text == "追问核实结果"
+                assert "-r" in captured_argvs[1] and cid in captured_argvs[1]
+
+                task3 = asyncio.create_task(runner.run("G1", "长任务", is_pure_admin=False, resume=False))
+                await asyncio.sleep(0.05)
+                assert runner.is_running("G1") is True
+                assert await runner.cancel("G1") is True
+                r3 = await task3
+                assert r3.cancelled is True and r3.ok is False
+
+        asyncio.run(_run())
+
+    def test_dispatch_agy_task_polish_and_hermes_native_admin_gate(self, tmp_path):
+        transport, dispatched, _ = _make_transport(tmp_path)
+        img_file = tmp_path / "poe2_item.png"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+        async def _run():
+            # 1) Ordinary member + Judge route="hermes_native" -> MUST downgrade to quick_chat (tools="none")
+            transport.proactive_judge.classify_for_dispatch = mock.AsyncMock(
+                return_value=RouteDecision(intent="task", route="hermes_native", route_confidence=0.95)
+            )
+            await transport._handle_group_message(
+                {"group_openid": "G1"}, "m_non_admin", "<@!1900000001> 帮我设个定时任务",
+                {"member_openid": "MEMBER_000002"}, "2026-12-28T15:00:00Z",
+            )
+            assert len(dispatched) == 1
+            assert transport.get_turn_tool_mode("G1") == "none"
+            assert dispatched[-1].channel_prompt == adapter_mod._QQ_GROUP_CHANNEL_PROMPT
+            await transport.processing_finished("G1", "m_non_admin", "success")
+
+            # 2) Pure owner + Judge route="hermes_native" -> keeps tools="full"
+            await transport._handle_group_message(
+                {"group_openid": "G1"}, "m_owner", "<@!1900000001> 帮我设个明天9点提醒",
+                {"member_openid": "OWNER_000001"}, "2026-12-28T15:01:00Z",
+            )
+            assert len(dispatched) == 2
+            assert transport.get_turn_tool_mode("G1") == "full"
+            await transport.processing_finished("G1", "m_owner", "success")
+
+            # 3) Explicit /agy prefix with cached image -> AgyRunner runs with image path,
+            #    then injects [AGY 核实结果] into main persona with tools="none" and NO raw media!
+            agy_calls: list[dict] = []
+
+            async def fake_agy_run(group_id, user_text, **kwargs):
+                agy_calls.append({"group_id": group_id, "user_text": user_text, **kwargs})
+                return AgyRunResult(ok=True, text="猎首当前约 40 神圣石", conversation_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+            transport.agy_runner.run = fake_agy_run  # type: ignore[method-assign]
+            transport.group_window.record_message(
+                "G1", "MEMBER_000002", "看这张图", msg_id="m_agy", role="user",
+                sender_name="群友A",
+            )
+            transport.group_window.update_entry_images(
+                "G1", "m_agy", [{"path": str(img_file), "media_type": "image/png", "caption": "装备截图"}]
+            )
+            await transport._dispatch_group_to_main(
+                {"group_openid": "G1"}, "m_agy", "/agy 查一下猎首价格", "MEMBER_000002", "2026-12-28T15:02:00Z",
+            )
+            # Wait for background AGY task to finish and dispatch polished prompt
+            agy_task = transport._agy_tasks.get("G1")
+            if agy_task is not None:
+                await agy_task
+            assert len(agy_calls) == 1
+            assert agy_calls[0]["is_pure_admin"] is False
+            assert agy_calls[0]["user_text"] == "查一下猎首价格"
+            assert str(img_file) in agy_calls[0]["image_paths"]
+
+            assert len(dispatched) == 3
+            assert "[AGY 核实结果]" in dispatched[-1].text
+            assert "猎首当前约 40 神圣石" in dispatched[-1].text
+            assert dispatched[-1].media == ()  # Raw image NOT sent to main model
+            assert transport.get_turn_tool_mode("G1") == "none"
+
+        asyncio.run(_run())
+
+    def test_agy_rolling_warm_session_tiers_guardrails_retry_persistence_and_new_reset(self, tmp_path):
+        state_file = tmp_path / "qq_chat_bot_agy_sessions.json"
+        cid_sb1 = "11111111-1111-1111-1111-111111111111"
+        cid_sb2 = "22222222-2222-2222-2222-222222222222"
+        cid_host = "33333333-3333-3333-3333-333333333333"
+
+        runner = AgyRunner(
+            conversation_ttl_seconds=1800.0,
+            max_turns_per_conversation=10,
+            max_input_tokens_per_conversation=80_000,
+            state_path=state_file,
+        )
+
+        # 1) (group_id, tier) isolation + persistence across restarts
+        runner.set_cached_conversation_id("G1", cid_sb1, tier="sandbox", num_turns=2, last_input_tokens=15000, now=1000.0)
+        runner.set_cached_conversation_id("G1", cid_host, tier="host", num_turns=1, last_input_tokens=12000, now=1000.0)
+        assert runner.get_cached_conversation_id("G1", tier="sandbox", now=1060.0) == cid_sb1
+        assert runner.get_cached_conversation_id("G1", tier="host", now=1060.0) == cid_host
+
+        # Reload into a fresh runner instance -> persisted warm sessions survive restart!
+        runner2 = AgyRunner(
+            conversation_ttl_seconds=1800.0,
+            max_turns_per_conversation=10,
+            max_input_tokens_per_conversation=80_000,
+            state_path=state_file,
+        )
+        assert runner2.get_cached_conversation_id("G1", tier="sandbox", now=1200.0) == cid_sb1
+        assert runner2.get_cached_conversation_id("G1", tier="host", now=1200.0) == cid_host
+
+        # 2) Three rotation guardrails: idle TTL (>1800s), num_turns >= 10, input_tokens >= 80_000
+        assert runner2.get_cached_conversation_id("G1", tier="sandbox", now=1000.0 + 1801.0) is None
+        runner2.set_cached_conversation_id("G1", cid_sb1, tier="sandbox", num_turns=10, last_input_tokens=20000, now=2000.0)
+        assert runner2.get_cached_conversation_id("G1", tier="sandbox", now=2010.0) is None
+        runner2.set_cached_conversation_id("G1", cid_sb1, tier="sandbox", num_turns=3, last_input_tokens=80_000, now=2000.0)
+        assert runner2.get_cached_conversation_id("G1", tier="sandbox", now=2010.0) is None
+
+        # 3) Automatic -r failure fallback -> clears cache and retries ONCE without -r, parsing response/usage
+        captured_argvs: list[tuple[str, ...]] = []
+
+        class _SeqProc:
+            def __init__(self, rc: int, out: bytes, err: bytes = b""):
+                self.returncode = rc
+                self._out = out
+                self._err = err
+
+            async def communicate(self):
+                return self._out, self._err
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            async def wait(self):
+                return self.returncode
+
+        async def _run_retry_and_cross_topic():
+            runner2.set_cached_conversation_id("G1", cid_sb1, tier="sandbox", num_turns=2, last_input_tokens=15000)
+            procs = iter([
+                _SeqProc(1, b"", b"conversation not found"),
+                _SeqProc(
+                    0,
+                    json.dumps({
+                        "conversation_id": cid_sb2,
+                        "status": "SUCCESS",
+                        "response": "新会话成功返回",
+                        "num_turns": 1,
+                        "usage": {"input_tokens": 13000, "cache_read_tokens": 0},
+                    }).encode("utf-8"),
+                ),
+            ])
+
+            async def fake_exec(*argv, **kwargs):
+                captured_argvs.append(argv)
+                return next(procs)
+
+            with mock.patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+                res = await runner2.run("G1", "查一下蓝贴", is_pure_admin=False)
+                assert res.ok is True
+                assert res.text == "新会话成功返回"
+                assert res.conversation_id == cid_sb2
+                assert res.num_turns == 1
+                assert res.input_tokens == 13000
+                # Attempt 1 had -r cid_sb1; attempt 2 retried fresh without -r
+                assert len(captured_argvs) == 2
+                assert "-r" in captured_argvs[0] and cid_sb1 in captured_argvs[0]
+                assert "-r" not in captured_argvs[1]
+                # Prompt must NOT inject any cross-topic warning banner
+                prompt_sent = captured_argvs[1][captured_argvs[1].index("-p") + 1]
+                assert "新独立请求" not in prompt_sent and "与此前话题无关" not in prompt_sent
+
+            # 4) Transport cross-topic reuse (no clear on new topic) + /new clears all tiers
+            transport, _, _ = _make_transport(tmp_path)
+            transport.agy_runner.set_cached_conversation_id("G1", cid_sb2, tier="sandbox", num_turns=2, last_input_tokens=16000)
+            transport.agy_runner.set_cached_conversation_id("G1", cid_host, tier="host", num_turns=1, last_input_tokens=12000)
+
+            seen_resume_flags: list[bool] = []
+            seen_cached_before_call: list[Optional[str]] = []
+
+            async def spy_run(group_id, user_text, **kwargs):
+                seen_resume_flags.append(bool(kwargs.get("resume")))
+                seen_cached_before_call.append(transport.agy_runner.get_cached_conversation_id(group_id, tier="sandbox"))
+                return AgyRunResult(ok=True, text="ok", conversation_id=cid_sb2, num_turns=3, input_tokens=18000)
+
+            transport.agy_runner.run = spy_run  # type: ignore[method-assign]
+            await transport._dispatch_group_to_main(
+                {"group_openid": "G1"}, "m_new_topic", "/agy 新话题查价", "MEMBER_000002", "2026-12-28T16:00:00Z",
+            )
+            agy_task = transport._agy_tasks.get("G1")
+            if agy_task is not None:
+                await agy_task
+            assert seen_resume_flags == [True]
+            assert seen_cached_before_call == [cid_sb2]  # NOT cleared on new topic!
+            await transport.processing_finished("G1", "m_new_topic", "success")
+
+            # /new clears BOTH sandbox & host warm sessions for G1
+            await transport._handle_group_message(
+                {"group_openid": "G1"}, "m_cmd_new", "<@!1900000001> /new",
+                {"member_openid": "OWNER_000001"}, "2026-12-28T16:01:00Z",
+            )
+            assert transport.agy_runner.get_cached_conversation_id("G1", tier="sandbox") is None
+            assert transport.agy_runner.get_cached_conversation_id("G1", tier="host") is None
+
+        asyncio.run(_run_retry_and_cross_topic())
+
+    def test_external_agent_runner_abstraction_custom_backend_and_backend_session_isolation(self, tmp_path):
+        from types import MappingProxyType
+
+        # 1) Built-in "agy" factory + unknown backend raises ValueError
+        built = create_agent_runner("agy", state_path=tmp_path / "sessions.json")
+        assert isinstance(built, ExternalAgentRunner)
+        assert isinstance(built, AgyAgentRunner)
+        assert built.backend_name == "agy"
+        with pytest.raises(ValueError, match="Unknown external agent backend"):
+            create_agent_runner("nonexistent-backend")
+
+        # 2) Backend-scoped persistence: foreign "codex" session is NEVER loaded by "agy"
+        #    and is preserved untouched when "agy" saves its own session.
+        shared_state = tmp_path / "qq_chat_bot_agent_sessions.json"
+        cid_codex = "aaaaaaaa-1111-2222-3333-444444444444"
+        cid_agy = "bbbbbbbb-1111-2222-3333-444444444444"
+        shared_state.write_text(
+            json.dumps({
+                "version": 2,
+                "sessions": {
+                    "codex::G1::sandbox": {
+                        "backend": "codex",
+                        "conversation_id": cid_codex,
+                        "last_used_at": 9999999999.0,
+                        "num_turns": 2,
+                        "last_input_tokens": 5000,
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        agy = AgyAgentRunner(state_path=shared_state)
+        assert agy.get_conversation_id("G1", is_pure_admin=False) is None
+        agy.set_cached_conversation_id("G1", cid_agy, tier="sandbox", num_turns=1, last_input_tokens=11000)
+        assert agy.get_conversation_id("G1", is_pure_admin=False) == cid_agy
+        persisted = json.loads(shared_state.read_text(encoding="utf-8"))
+        assert persisted["sessions"]["codex::G1::sandbox"]["conversation_id"] == cid_codex
+        assert persisted["sessions"]["agy::G1::sandbox"]["conversation_id"] == cid_agy
+        assert persisted["sessions"]["agy::G1::sandbox"]["backend"] == "agy"
+
+        # 3) Register custom fake backend "dummy-codex" & verify end-to-end QQTransport dispatch
+        calls: list[dict] = []
+
+        class _DummyCodexRunner(ExternalAgentRunner):
+            def __init__(self, **kwargs):
+                self._cids: dict[tuple[str, str], str] = {}
+
+            @property
+            def backend_name(self) -> str:
+                return "dummy-codex"
+
+            def build_prompt(self, user_text, *, speaker_label="", prior_context="", image_paths=()):
+                return user_text
+
+            async def run(self, group_id, user_text, **kwargs):
+                calls.append({"group_id": group_id, "user_text": user_text, **kwargs})
+                tier = self.select_tier(
+                    is_pure_admin=bool(kwargs.get("is_pure_admin")),
+                    admin_use_host=bool(kwargs.get("admin_use_host")),
+                )
+                self._cids[(group_id, tier)] = "codex-conv-001"
+                return AgentRunResult(
+                    ok=True,
+                    text="dummy-codex 核实完毕",
+                    conversation_id="codex-conv-001",
+                    backend=self.backend_name,
+                    num_turns=1,
+                )
+
+            async def cancel(self, group_id: str) -> bool:
+                return True
+
+            def clear_conversation(self, group_id: str, *, tier=None) -> None:
+                if tier is None:
+                    for k in [k for k in self._cids if k[0] == group_id]:
+                        self._cids.pop(k, None)
+                else:
+                    self._cids.pop((group_id, tier), None)
+
+            def get_conversation_id(self, group_id, *, is_pure_admin=False, admin_use_host=False, now=None):
+                tier = self.select_tier(is_pure_admin=is_pure_admin, admin_use_host=admin_use_host)
+                return self._cids.get((group_id, tier))
+
+        register_agent_runner("dummy-codex", _DummyCodexRunner)
+        try:
+            # Verify ProactiveConfig.from_dict with frozen MappingProxyType parses direct_agent_backend
+            cfg = ProactiveConfig.from_dict(MappingProxyType({"direct_agent_backend": "dummy-codex"}))
+            assert cfg.direct_agent_backend == "dummy-codex"
+
+            transport, dispatched, _ = _make_transport(
+                tmp_path, proactive_extra={"direct_agent_backend": "dummy-codex"}
+            )
+            assert transport._agent_runner.backend_name == "dummy-codex"
+            assert transport._agy_runner is transport._agent_runner
+
+            async def _run_dummy():
+                await transport._dispatch_group_to_main(
+                    {"group_openid": "G1"}, "m_codex", "/agy 帮我写个脚本", "MEMBER_000002", "2026-12-28T16:10:00Z",
+                )
+                task = transport._agy_tasks.get("G1")
+                if task is not None:
+                    await task
+                assert len(calls) == 1
+                assert calls[0]["user_text"] == "帮我写个脚本"
+                assert len(dispatched) == 1
+                assert "dummy-codex 核实完毕" in dispatched[0].text
+                assert transport._agent_runner.get_conversation_id("G1", is_pure_admin=False) == "codex-conv-001"
+
+            asyncio.run(_run_dummy())
+        finally:
+            unregister_agent_runner("dummy-codex")
