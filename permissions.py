@@ -51,6 +51,7 @@ SANDBOX_BLOCKED_TOOLS = frozenset({
     "qq_send_group_message",
     "read_terminal",
     "close_terminal",
+    "delegate_task",
 })
 READ_FILE_TOOLS = frozenset({"read_file", "search_files"})
 WRITE_FILE_TOOLS = frozenset({"write_file", "patch"})

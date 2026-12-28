@@ -29,6 +29,7 @@ def test_sdk_plugin_declarations():
     assert {t.name for t in plugin.tools} == {
         "qq_send_group_message",
         "qq_get_group_window",
+        "qq_get_subagent_result",
         "qq_list_groups",
     }
     assert plugin.initializer is not None

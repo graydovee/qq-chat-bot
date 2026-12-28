@@ -16,8 +16,10 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -32,6 +34,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SANDBOX_BRIDGE_CMD = "/home/ubuntu/.local/bin/qq-agy-exec"
 DEFAULT_HOST_AGY_CMD = "/home/ubuntu/.local/bin/agy-run"
+DEFAULT_SANDBOX_WORKDIR = Path("/var/tmp/qq-agy-sandbox/workspace")
+DEFAULT_SANDBOX_CONTAINER_WORKDIR = "/workspace"
+_STAGED_IMAGE_MAX_AGE_SECONDS = 3600.0
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -67,6 +72,8 @@ class AgyAgentRunner(ExternalAgentRunner):
         max_input_tokens_per_conversation: int = 80_000,
         max_result_chars: int = 12000,
         state_path: Optional[Path] = None,
+        sandbox_workdir: Optional[Path] = None,
+        sandbox_container_workdir: str = DEFAULT_SANDBOX_CONTAINER_WORKDIR,
     ) -> None:
         self.sandbox_bridge_cmd = str(sandbox_bridge_cmd or DEFAULT_SANDBOX_BRIDGE_CMD).strip()
         self.host_cmd = str(host_cmd or DEFAULT_HOST_AGY_CMD).strip()
@@ -76,6 +83,13 @@ class AgyAgentRunner(ExternalAgentRunner):
         self.max_input_tokens_per_conversation = max(1000, int(max_input_tokens_per_conversation))
         self.max_result_chars = max(500, int(max_result_chars))
         self.state_path: Optional[Path] = Path(state_path) if state_path is not None else None
+        self.sandbox_workdir: Path = (
+            Path(sandbox_workdir) if sandbox_workdir is not None else DEFAULT_SANDBOX_WORKDIR
+        )
+        self.sandbox_container_workdir: str = (
+            str(sandbox_container_workdir or DEFAULT_SANDBOX_CONTAINER_WORKDIR).rstrip("/")
+            or DEFAULT_SANDBOX_CONTAINER_WORKDIR
+        )
 
         # group_id -> currently running asyncio.subprocess.Process
         self._running_procs: dict[str, asyncio.subprocess.Process] = {}
@@ -321,6 +335,46 @@ class AgyAgentRunner(ExternalAgentRunner):
             parts.append(f"[附带图片本地路径（可直接读取分析）]\n{img_lines}")
         return "\n\n".join(parts)
 
+    def _stage_sandbox_images(self, image_paths: Sequence[str]) -> list[str]:
+        """Copy host-cached QQ images into the Docker-mounted sandbox workspace
+        (``<sandbox_workdir>/.qq_images/``) and return container-visible ``/workspace/.qq_images/...`` paths.
+        Automatically prunes staged images older than 1 hour."""
+        raw_paths = [str(p).strip() for p in (image_paths or ()) if str(p or "").strip()]
+        if not raw_paths:
+            return []
+
+        stage_dir = self.sandbox_workdir / ".qq_images"
+        try:
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            now_ts = time.time()
+            for child in stage_dir.iterdir():
+                if child.is_file():
+                    with contextlib.suppress(OSError):
+                        if (now_ts - child.stat().st_mtime) > _STAGED_IMAGE_MAX_AGE_SECONDS:
+                            child.unlink()
+        except OSError:
+            logger.warning("[agy-runner] Cannot prepare sandbox image stage dir %s", stage_dir, exc_info=True)
+            return raw_paths
+
+        mapped: list[str] = []
+        for raw in raw_paths:
+            src = Path(raw)
+            if not src.is_file():
+                mapped.append(raw)
+                continue
+            ext = src.suffix.lower() if src.suffix and len(src.suffix) <= 10 else ".jpg"
+            fname = f"qq_{uuid.uuid4().hex[:12]}{ext}"
+            dst = stage_dir / fname
+            try:
+                shutil.copy2(src, dst)
+                with contextlib.suppress(OSError):
+                    os.chmod(dst, 0o644)
+                mapped.append(f"{self.sandbox_container_workdir}/.qq_images/{fname}")
+            except OSError:
+                logger.warning("[agy-runner] Failed to stage image %s into %s", src, dst, exc_info=True)
+                mapped.append(raw)
+        return mapped
+
     def build_argv(
         self,
         prompt: str,
@@ -336,6 +390,7 @@ class AgyAgentRunner(ExternalAgentRunner):
             cmd,
             "-p",
             prompt,
+            "--dangerously-skip-permissions",
             "--output-format",
             "json",
             "--print-timeout",
@@ -507,11 +562,16 @@ class AgyAgentRunner(ExternalAgentRunner):
         )
         tier = self.select_tier(is_pure_admin=is_pure_admin, admin_use_host=admin_use_host)
         resume_cid = self.get_cached_conversation_id(group_id, tier=tier) if resume else None
+        effective_images = (
+            self._stage_sandbox_images(image_paths)
+            if tier == "sandbox" and image_paths
+            else list(image_paths or ())
+        )
         prompt = self.build_prompt(
             user_text,
             speaker_label=speaker_label,
             prior_context=prior_context,
-            image_paths=image_paths,
+            image_paths=effective_images,
         )
 
         if self.is_running(group_id):

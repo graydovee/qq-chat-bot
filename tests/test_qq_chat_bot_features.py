@@ -863,6 +863,7 @@ class TestHermesSdkIntegration:
         assert {t.name for t in plugin.tools} == {
             "qq_send_group_message",
             "qq_get_group_window",
+            "qq_get_subagent_result",
             "qq_list_groups",
         }
 
@@ -887,8 +888,10 @@ class TestDirectAgyAndMiddleware:
         assert isinstance(prompt, str)
         for kw in ("闲聊", "PoE2", "看图翻译", "写脚本", "定时提醒", "本机运维"):
             assert kw in prompt
-        # Must never leak internal routing or tool-stripping mechanics
-        for forbidden in ("AGY", "turn_tool_mode", "tools=None", "quick_chat", "hermes_native"):
+        # Must never contain negative "pink elephant" terms or leak internal routing mechanics
+        for forbidden in (
+            "[参考资料]", "不要提及", "AGY", "底层工具", "核实过程", "turn_tool_mode", "tools=None", "quick_chat", "hermes_native"
+        ):
             assert forbidden not in prompt
 
     def test_llm_request_middleware_strips_tools_on_none_and_keeps_full_for_admin(self, tmp_path):
@@ -939,7 +942,7 @@ class TestDirectAgyAndMiddleware:
             assert res.reasoning is not None and res.reasoning.effort == "low"
 
             blk = tools_mod._on_tool_before_call(_FakeCtx(), _FakeToolEvent())
-            assert blk is not None and "禁止调用工具" in blk.message
+            assert blk is not None and "禁止调用" in blk.message
 
             # 2) turn_tool_mode == "full" + pure admin -> middleware abstains (None), tools preserved
             transport.set_turn_tool_mode("G1", "full")
@@ -950,24 +953,142 @@ class TestDirectAgyAndMiddleware:
             res_non_admin = tools_mod._on_llm_request(_FakeCtx(), _FakeModelReq())
             assert res_non_admin is not None and "tools" not in res_non_admin.request
 
-            # 4) turn.end cleans up turn_tool_mode
+            # 4) Turn 1 synthetic qq_get_subagent_result toolcall injection for BOTH Chat Completions (`messages`)
+            #    and Codex Responses API (`input`), with single `qq_get_subagent_result` schema + `tool_choice="none"`
             transport.set_turn_tool_mode("G1", "none")
+            rec = transport.record_subagent_result(
+                "G1",
+                goal="查猎首价格",
+                status="completed",
+                result="猎首当前约 40 神圣石",
+                result_id="sub_test0001",
+                backend="agy",
+            )
+            assert rec["result_id"] == "sub_test0001"
+            res_chat = tools_mod._on_llm_request(_FakeCtx(), _FakeModelReq())
+            assert res_chat is not None
+            assert res_chat.request["tool_choice"] == "none"
+            assert len(res_chat.request["tools"]) == 1
+            assert res_chat.request["tools"][0]["function"]["name"] == "qq_get_subagent_result"
+            msgs = res_chat.request["messages"]
+            assert msgs[-2]["role"] == "assistant"
+            assert msgs[-2]["tool_calls"][0]["function"]["name"] == "qq_get_subagent_result"
+            assert "sub_test0001" in msgs[-2]["tool_calls"][0]["function"]["arguments"]
+            assert msgs[-1]["role"] == "tool"
+            assert msgs[-1]["name"] == "qq_get_subagent_result"
+            assert "猎首当前约 40 神圣石" in msgs[-1]["content"]
+
+            class _FakeResponsesReq:
+                session_id = "sess_g1"
+                request = MappingProxyType({
+                    "model": "gpt-6.3-astra",
+                    "input": (MappingProxyType({"type": "message", "role": "user", "content": "查猎首价格"}),),
+                    "tools": (MappingProxyType({"type": "function", "name": "terminal"}),),
+                    "tool_choice": "auto",
+                })
+
+            res_resp = tools_mod._on_llm_request(_FakeCtx(), _FakeResponsesReq())
+            assert res_resp is not None
+            assert res_resp.request["tool_choice"] == "none"
+            assert len(res_resp.request["tools"]) == 1
+            assert res_resp.request["tools"][0]["name"] == "qq_get_subagent_result"
+            inp = res_resp.request["input"]
+            assert inp[-2]["type"] == "function_call"
+            assert inp[-2]["name"] == "qq_get_subagent_result"
+            assert inp[-1]["type"] == "function_call_output"
+            assert "猎首当前约 40 神圣石" in inp[-1]["output"]
+
+            # Turn 1 blocks even qq_get_subagent_result while pending_subagent is active (guaranteed 1 shot)
+            class _FakeReadArchiveEvent:
+                session_id = "sess_g1"
+                tool_name = "qq_get_subagent_result"
+                args = {"result_id": "latest"}
+
+            assert tools_mod._on_tool_before_call(_FakeCtx(), _FakeReadArchiveEvent()) is not None
+
+            # 5) turn.end cleans up turn_tool_mode and pending_subagent_result (archive stays persisted!)
             tools_mod._on_turn_end(_FakeCtx(), _FakeToolEvent())
             assert transport.get_turn_tool_mode("G1") == "full"
+            assert transport.get_pending_subagent_result("G1") is None
+            assert transport.has_subagent_results("G1") is True
+
+            # 6) Turn 2 quick_chat WITH archived results: strips all heavy tools, exposes ONLY read-only
+            #    qq_get_subagent_result with tool_choice="auto", and tool.before_call allows ONLY it!
+            transport.set_turn_tool_mode("G1", "none")
+            res_followup = tools_mod._on_llm_request(_FakeCtx(), _FakeModelReq())
+            assert res_followup is not None
+            assert res_followup.request["tool_choice"] == "auto"
+            assert len(res_followup.request["tools"]) == 1
+            assert res_followup.request["tools"][0]["function"]["name"] == "qq_get_subagent_result"
+            assert tools_mod._on_tool_before_call(_FakeCtx(), _FakeReadArchiveEvent()) is None
+            assert tools_mod._on_tool_before_call(_FakeCtx(), _FakeToolEvent()) is not None
+
+            # 7) Real qq_get_subagent_result tool call works for current group, searches keywords,
+            #    and NEVER leaks another group's archive; delegate_task is blocked for ordinary members.
+            out_latest = json.loads(
+                tools_mod.qq_get_subagent_result(_FakeCtx(), tools_mod.SubagentResultParams(result_id="latest"))
+            )
+            assert out_latest["ok"] is True and out_latest["result"] == "猎首当前约 40 神圣石"
+            out_search = json.loads(
+                tools_mod.qq_get_subagent_result(_FakeCtx(), tools_mod.SubagentResultParams(query="猎首"))
+            )
+            assert out_search["ok"] is True and out_search["count"] == 1
+            assert out_search["entries"][0]["result_id"] == "sub_test0001"
+
+            class _OtherGroupOrigin:
+                platform = "qqbot"
+                chat_type = "group"
+                chat_id = "G_OTHER"
+
+            class _OtherGroupSession:
+                session_id = "sess_other"
+                session_key = "agent:main:qqbot:group:G_OTHER"
+                origin = _OtherGroupOrigin()
+
+            class _OtherGroupCtx:
+                session = _OtherGroupSession()
+                services = None
+
+            out_other = json.loads(
+                tools_mod.qq_get_subagent_result(_OtherGroupCtx(), tools_mod.SubagentResultParams(result_id="sub_test0001"))
+            )
+            assert out_other["ok"] is False
+
+            # Real Hermes delegate_task is blocked for ordinary members in SANDBOX_BLOCKED_TOOLS
+            transport.permissions.reset_turn_actors("G1", "MEMBER_000002", session_id="sess_g1")
+            perm_dir = transport.permissions.evaluate_tool_call("delegate_task", {"goal": "x"}, session_id="sess_g1")
+            assert perm_dir is not None and perm_dir["action"] == "block"
         finally:
             tools_mod.transports.unregister(transport, profile="default")
 
     def test_agy_runner_command_selection_prompt_json_and_cancel(self, tmp_path):
+        sandbox_ws = tmp_path / "sandbox_ws"
         runner = AgyRunner(
             sandbox_bridge_cmd="/home/ubuntu/.local/bin/qq-agy-exec",
             host_cmd="/home/ubuntu/.local/bin/agy-run",
             default_timeout_seconds=120.0,
+            sandbox_workdir=sandbox_ws,
         )
-        # Sandbox vs host selection
+        # Sandbox vs host selection + --dangerously-skip-permissions ALWAYS present
         assert runner.select_command(is_pure_admin=False, admin_use_host=False).endswith("qq-agy-exec")
         assert runner.select_command(is_pure_admin=False, admin_use_host=True).endswith("qq-agy-exec")
         assert runner.select_command(is_pure_admin=True, admin_use_host=False).endswith("qq-agy-exec")
         assert runner.select_command(is_pure_admin=True, admin_use_host=True).endswith("agy-run")
+        argv_sb = runner.build_argv("hello", is_pure_admin=False)
+        assert "--dangerously-skip-permissions" in argv_sb
+        argv_host = runner.build_argv("hello", is_pure_admin=True, admin_use_host=True)
+        assert "--dangerously-skip-permissions" in argv_host
+
+        # Sandbox image staging: copies host image into <sandbox_workdir>/.qq_images/ and rewrites
+        # path to /workspace/.qq_images/... so Docker container can read it
+        host_img = tmp_path / "host_gear.png"
+        host_img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x01" * 16)
+        staged_paths = runner._stage_sandbox_images([str(host_img)])
+        assert len(staged_paths) == 1
+        assert staged_paths[0].startswith("/workspace/.qq_images/qq_")
+        assert staged_paths[0].endswith(".png")
+        staged_file = sandbox_ws / ".qq_images" / Path(staged_paths[0]).name
+        assert staged_file.is_file() and staged_file.read_bytes() == host_img.read_bytes()
 
         # Prompt with prior context + cached image paths
         prompt = runner.build_prompt(
@@ -1105,10 +1226,51 @@ class TestDirectAgyAndMiddleware:
             assert str(img_file) in agy_calls[0]["image_paths"]
 
             assert len(dispatched) == 3
-            assert "[AGY 核实结果]" in dispatched[-1].text
-            assert "猎首当前约 40 神圣石" in dispatched[-1].text
+            # User prompt stays 100% pure (NO [参考资料], NO pink-elephant terms);
+            # subagent output is stored for synthetic delegate_task toolcall injection!
+            for forbidden in ("[参考资料]", "不要提及", "AGY", "核实结果", "核实过程", "底层工具", "不要调用"):
+                assert forbidden not in dispatched[-1].text
+            pending_sub = transport.get_pending_subagent_result("G1")
+            assert pending_sub is not None
+            assert pending_sub["tool_name"] == "qq_get_subagent_result"
+            assert pending_sub["goal"] == "查一下猎首价格"
+            assert "猎首当前约 40 神圣石" in pending_sub["output"]
+            assert transport.get_subagent_result("G1", pending_sub["result_id"])["result"] == "猎首当前约 40 神圣石"
             assert dispatched[-1].media == ()  # Raw image NOT sent to main model
             assert transport.get_turn_tool_mode("G1") == "none"
+            await transport.processing_finished("G1", "m_agy", "success")
+            assert transport.get_pending_subagent_result("G1") is None
+            # Archive survives processing_finished & /new (no TTL, FIFO cap 20)
+            assert transport.get_subagent_result("G1", "latest")["result"] == "猎首当前约 40 神圣石"
+
+            # 4) Failure/timeout stores failed status in synthetic subagent tool output without polluting user text,
+            #    AND passes original image through to main model as visual fallback!
+            async def fake_agy_fail(group_id, user_text, **kwargs):
+                return AgyRunResult(ok=False, error="AGY 执行超时（>600s）", timed_out=True)
+
+            transport.agy_runner.run = fake_agy_fail  # type: ignore[method-assign]
+            transport.group_window.record_message(
+                "G1", "MEMBER_000002", "看这张装备图", msg_id="m_agy_fail", role="user",
+                sender_name="群友A",
+            )
+            transport.group_window.update_entry_images(
+                "G1", "m_agy_fail", [{"path": str(img_file), "media_type": "image/png", "caption": "装备截图"}]
+            )
+            await transport._dispatch_group_to_main(
+                {"group_openid": "G1"}, "m_agy_fail", "/agy 查个冷门词条", "MEMBER_000002", "2026-12-28T15:03:00Z",
+            )
+            agy_task2 = transport._agy_tasks.get("G1")
+            if agy_task2 is not None:
+                await agy_task2
+            assert len(dispatched) == 4
+            for forbidden in ("[参考资料]", "不要提及", "AGY", "核实失败", "底层", "600s"):
+                assert forbidden not in dispatched[-1].text
+            assert len(dispatched[-1].media) == 1
+            media_loc = getattr(dispatched[-1].media[0], "source", getattr(dispatched[-1].media[0], "path", ""))
+            assert str(media_loc) == str(img_file)
+            pending_fail = transport.get_pending_subagent_result("G1")
+            assert pending_fail is not None
+            assert '"status": "failed"' in pending_fail["output"]
 
         asyncio.run(_run())
 
@@ -1228,13 +1390,29 @@ class TestDirectAgyAndMiddleware:
             assert seen_cached_before_call == [cid_sb2]  # NOT cleared on new topic!
             await transport.processing_finished("G1", "m_new_topic", "success")
 
-            # /new clears BOTH sandbox & host warm sessions for G1
+            # /new clears BOTH sandbox & host warm sessions for G1, but preserves subagent result archive
+            transport.record_subagent_result("G1", goal="长期测试", status="completed", result="保留内容", result_id="sub_keep1")
             await transport._handle_group_message(
                 {"group_openid": "G1"}, "m_cmd_new", "<@!1900000001> /new",
                 {"member_openid": "OWNER_000001"}, "2026-12-28T16:01:00Z",
             )
             assert transport.agy_runner.get_cached_conversation_id("G1", tier="sandbox") is None
             assert transport.agy_runner.get_cached_conversation_id("G1", tier="host") is None
+            assert transport.get_subagent_result("G1", "sub_keep1")["result"] == "保留内容"
+
+            # Archive FIFO cap at 20 and survives restart (no TTL)
+            for idx in range(25):
+                transport.record_subagent_result(
+                    "G1", goal=f"第{idx}次查询", status="completed", result=f"结果{idx}",
+                    result_id=f"sub_fifo_{idx:02d}", created_at=1000.0 + idx,
+                )
+            reloaded, _, _ = _make_transport(tmp_path)
+            all_entries = reloaded.search_subagent_results("G1", limit=20)
+            assert len(all_entries) == 20
+            assert all_entries[0]["result_id"] == "sub_fifo_24"
+            assert all_entries[-1]["result_id"] == "sub_fifo_05"
+            assert reloaded.get_subagent_result("G1", "sub_fifo_00") is None
+            assert reloaded.get_subagent_result("G1", "sub_fifo_05")["result"] == "结果5"
 
         asyncio.run(_run_retry_and_cross_topic())
 
@@ -1343,7 +1521,9 @@ class TestDirectAgyAndMiddleware:
                 assert len(calls) == 1
                 assert calls[0]["user_text"] == "帮我写个脚本"
                 assert len(dispatched) == 1
-                assert "dummy-codex 核实完毕" in dispatched[0].text
+                pending_codex = transport.get_pending_subagent_result("G1")
+                assert pending_codex is not None
+                assert "dummy-codex 核实完毕" in pending_codex["output"]
                 assert transport._agent_runner.get_conversation_id("G1", is_pure_admin=False) == "codex-conv-001"
 
             asyncio.run(_run_dummy())

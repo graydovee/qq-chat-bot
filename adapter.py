@@ -563,13 +563,19 @@ class QQTransport:
             agy_bridge_cmd=perm_raw.get("agy_bridge_cmd", "/home/ubuntu/.local/bin/qq-agy-exec"),
             agy_sandbox_workdir=Path(str(perm_raw.get("agy_sandbox_workdir") or "/var/tmp/qq-agy-sandbox/workspace")),
         )
-        # Per-group main-LLM tool mode ("none" | "full") & pluggable external agent runner
+        # Per-group main-LLM tool mode ("none" | "full"), subagent result archive & external runner
         self._turn_tool_mode: dict[str, str] = {}
+        self._pending_subagent_results: dict[str, dict[str, str]] = {}
+        self._subagent_results_path = hermes_home / "qq_chat_bot_subagent_results.json"
+        self._subagent_results_max_per_group: int = 20
+        self._subagent_results: dict[str, list[dict[str, Any]]] = {}
+        self._load_subagent_results()
         self._agy_tasks: dict[str, asyncio.Task[None]] = {}
         backend_name = str(getattr(proactive_cfg, "direct_agent_backend", "agy") or "agy").strip().lower()
         self._agent_runner: ExternalAgentRunner = create_agent_runner(
             backend=backend_name,
             sandbox_bridge_cmd=self.permissions.agy_bridge_cmd or "/home/ubuntu/.local/bin/qq-agy-exec",
+            sandbox_workdir=self.permissions.agy_sandbox_workdir,
             default_timeout_seconds=float(getattr(proactive_cfg, "direct_agy_timeout_seconds", 600.0)),
             state_path=hermes_home / "qq_chat_bot_agent_sessions.json",
         )
@@ -779,6 +785,198 @@ class QQTransport:
     def clear_turn_tool_mode(self, group_id: str) -> None:
         if group_id:
             self._turn_tool_mode.pop(group_id, None)
+            self._pending_subagent_results.pop(group_id, None)
+
+    def _load_subagent_results(self) -> None:
+        path = getattr(self, "_subagent_results_path", None)
+        if path is None or not path.exists():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            return
+        groups = raw.get("groups") if isinstance(raw, dict) else None
+        if not isinstance(groups, dict):
+            return
+        limit = max(1, int(getattr(self, "_subagent_results_max_per_group", 20)))
+        for gid, entries in groups.items():
+            if not isinstance(entries, list):
+                continue
+            cleaned: list[dict[str, Any]] = []
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                rid = str(item.get("result_id") or "").strip()
+                if not rid:
+                    continue
+                cleaned.append({
+                    "result_id": rid,
+                    "goal": str(item.get("goal") or ""),
+                    "status": str(item.get("status") or "completed"),
+                    "result": str(item.get("result") or ""),
+                    "error": str(item.get("error") or ""),
+                    "backend": str(item.get("backend") or ""),
+                    "created_at": float(item.get("created_at") or 0.0),
+                })
+            if cleaned:
+                self._subagent_results[str(gid)] = cleaned[-limit:]
+
+    def _save_subagent_results(self) -> None:
+        path = getattr(self, "_subagent_results_path", None)
+        if path is None:
+            return
+        try:
+            _atomic_fsync_json_write(
+                path,
+                {
+                    "version": 1,
+                    "updated_at": time.time(),
+                    "groups": self._subagent_results,
+                },
+            )
+        except OSError:
+            logger.warning("[%s] Failed to persist subagent results to %s", self._log_tag, path, exc_info=True)
+
+    def record_subagent_result(
+        self,
+        group_id: str,
+        *,
+        goal: str,
+        status: str,
+        result: str = "",
+        error: str = "",
+        backend: str = "",
+        result_id: Optional[str] = None,
+        created_at: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Persist a subagent lookup result in the per-group FIFO archive (no TTL, capped at 20)
+        and stage it as the synthetic ``qq_get_subagent_result`` tool call for the current turn."""
+        rid = str(result_id or f"sub_{uuid.uuid4().hex[:8]}")
+        rec: dict[str, Any] = {
+            "result_id": rid,
+            "goal": str(goal or ""),
+            "status": str(status or "completed"),
+            "result": str(result or ""),
+            "error": str(error or ""),
+            "backend": str(backend or ""),
+            "created_at": float(created_at if created_at is not None else time.time()),
+        }
+        if group_id:
+            bucket = self._subagent_results.setdefault(group_id, [])
+            bucket.append(rec)
+            limit = max(1, int(getattr(self, "_subagent_results_max_per_group", 20)))
+            if len(bucket) > limit:
+                del bucket[:-limit]
+            self._save_subagent_results()
+
+            payload: dict[str, Any] = {
+                "ok": True,
+                "result_id": rid,
+                "goal": rec["goal"],
+                "status": rec["status"],
+            }
+            if rec["status"] == "completed":
+                payload["result"] = rec["result"]
+            else:
+                payload["error"] = rec["error"] or "暂未查到相关实时数据"
+            self.set_pending_subagent_result(
+                group_id,
+                goal=rec["goal"],
+                output=json.dumps(payload, ensure_ascii=False),
+                result_id=rid,
+                backend=rec["backend"],
+            )
+        return rec
+
+    def has_subagent_results(self, group_id: str) -> bool:
+        if not group_id:
+            return False
+        return bool(self._subagent_results.get(group_id))
+
+    def get_subagent_result(
+        self,
+        group_id: str,
+        result_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Read a single cached subagent result strictly scoped to *group_id*."""
+        if not group_id:
+            return None
+        bucket = self._subagent_results.get(group_id)
+        if not bucket:
+            return None
+        rid = str(result_id or "").strip()
+        if not rid or rid.lower() == "latest":
+            return dict(bucket[-1])
+        for item in reversed(bucket):
+            if item.get("result_id") == rid:
+                return dict(item)
+        return None
+
+    def search_subagent_results(
+        self,
+        group_id: str,
+        *,
+        query: str = "",
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List or keyword-search archived subagent results strictly scoped to *group_id* (newest first)."""
+        if not group_id:
+            return []
+        bucket = self._subagent_results.get(group_id)
+        if not bucket:
+            return []
+        q = str(query or "").strip().lower()
+        cap = max(1, min(int(limit or 10), int(getattr(self, "_subagent_results_max_per_group", 20))))
+        matches: list[dict[str, Any]] = []
+        for item in reversed(bucket):
+            if q:
+                haystack = f"{item.get('goal', '')}\n{item.get('result', '')}\n{item.get('error', '')}".lower()
+                if q not in haystack:
+                    continue
+            body = str(item.get("result") or item.get("error") or "")
+            matches.append({
+                "result_id": item.get("result_id", ""),
+                "goal": item.get("goal", ""),
+                "status": item.get("status", "completed"),
+                "created_at": item.get("created_at", 0.0),
+                "preview": body[:200] + ("…" if len(body) > 200 else ""),
+            })
+            if len(matches) >= cap:
+                break
+        return matches
+
+    def set_pending_subagent_result(
+        self,
+        group_id: str,
+        *,
+        goal: str,
+        output: str,
+        result_id: Optional[str] = None,
+        call_id: Optional[str] = None,
+        backend: str = "",
+    ) -> dict[str, str]:
+        """Store a synthetic ``qq_get_subagent_result`` tool call to be injected by ``llm_request`` middleware."""
+        rid = str(result_id or "latest")
+        rec = {
+            "call_id": str(call_id or f"call_subagent_{uuid.uuid4().hex[:12]}"),
+            "tool_name": "qq_get_subagent_result",
+            "result_id": rid,
+            "goal": str(goal or ""),
+            "output": str(output or ""),
+            "backend": str(backend or ""),
+        }
+        if group_id:
+            self._pending_subagent_results[group_id] = rec
+        return rec
+
+    def get_pending_subagent_result(self, group_id: str) -> Optional[dict[str, str]]:
+        if not group_id:
+            return None
+        return self._pending_subagent_results.get(group_id)
+
+    def clear_pending_subagent_result(self, group_id: str) -> None:
+        if group_id:
+            self._pending_subagent_results.pop(group_id, None)
 
     def _cancel_inflight_agy(self, group_id: str, *, clear_conversation: bool = False) -> bool:
         cancelled = False
@@ -2782,12 +2980,18 @@ class QQTransport:
                 # Resolve any remaining raw image attachments so AGY reads them directly
                 # without triggering main-model vision_analyze.
                 agy_image_paths = list(extra_image_urls)
+                agy_image_types = list(extra_image_types)
                 non_image_attachments = ingest_attachments
                 if self._has_image_attachments(ingest_attachments):
                     att_res = await self._process_attachments(ingest_attachments)
-                    for p in att_res.get("image_urls") or ():
+                    att_urls = list(att_res.get("image_urls") or ())
+                    att_types = list(att_res.get("image_media_types") or ())
+                    for idx_img, p in enumerate(att_urls):
                         if p and p not in agy_image_paths:
                             agy_image_paths.append(p)
+                            agy_image_types.append(
+                                att_types[idx_img] if idx_img < len(att_types) else "image/jpeg"
+                            )
                     if isinstance(ingest_attachments, list):
                         non_image_attachments = [
                             a for a in ingest_attachments
@@ -2816,6 +3020,7 @@ class QQTransport:
                     prior_context_text=prior_context_text,
                     final_text=final_text,
                     agy_image_paths=agy_image_paths,
+                    agy_image_types=agy_image_types,
                     non_image_attachments=non_image_attachments,
                     is_pure_admin=is_pure_admin,
                     is_followup=is_followup,
@@ -2862,6 +3067,7 @@ class QQTransport:
         prior_context_text: str,
         final_text: str,
         agy_image_paths: list[str],
+        agy_image_types: Optional[list[str]] = None,
         non_image_attachments: Any,
         is_pure_admin: bool,
         is_followup: bool,
@@ -2907,25 +3113,38 @@ class QQTransport:
             return
 
         if res.ok and res.text:
-            agy_block = (
-                "[AGY 核实结果]\n"
-                f"{res.text}\n"
-                "---\n"
-                "请直接基于以上核实结果，用你平时在群里的自然口吻简洁回复群友（不要提及 AGY、底层工具或核实过程，也不要调用任何工具）。"
+            self.record_subagent_result(
+                group_openid,
+                goal=agy_user_text,
+                status="completed",
+                result=res.text,
+                backend=self._agent_runner.backend_name,
             )
+            fallback_img_urls: list[str] = []
+            fallback_img_types: list[str] = []
         else:
-            agy_block = (
-                f"[AGY 核实失败: {res.error or '未知错误'}]\n"
-                "请用你平时在群里的自然口吻简短告知群友这次查询/处理暂时没成功，不要提及底层系统或调用工具。"
+            self.record_subagent_result(
+                group_openid,
+                goal=agy_user_text,
+                status="failed",
+                error=res.error or "暂未查到相关实时数据",
+                backend=self._agent_runner.backend_name,
             )
-        polished_prompt = f"{final_text}\n\n{agy_block}"
+            # If the external agent failed and the user attached image(s), pass them through
+            # to the main model as a fallback so Xiaoshi can still inspect the image directly.
+            fallback_img_urls = list(agy_image_paths)
+            fallback_img_types = (
+                list(agy_image_types)
+                if agy_image_types and len(agy_image_types) == len(agy_image_paths)
+                else ["image/jpeg"] * len(agy_image_paths)
+            )
         self.set_turn_tool_mode(group_openid, "none")
 
         try:
             await self._ingest(
-                d, msg_id, polished_prompt, non_image_attachments, timestamp,
+                d, msg_id, final_text, non_image_attachments, timestamp,
                 chat_id=group_openid, qq_chat_type="group", user_id=member, chat_type="group",
-                extra_image_urls=[], extra_image_media_types=[],
+                extra_image_urls=fallback_img_urls, extra_image_media_types=fallback_img_types,
                 channel_prompt=_QQ_GROUP_CHANNEL_PROMPT,
             )
         except Exception:

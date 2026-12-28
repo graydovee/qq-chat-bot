@@ -192,6 +192,18 @@ class GetGroupWindowParams(ToolParams):
     limit: int = Field(default=20, ge=1, le=100, description="Max recent messages to return (default 20).")
 
 
+class SubagentResultParams(ToolParams):
+    result_id: str = Field(
+        default="latest",
+        description="Result ID to inspect, 'latest' for the most recent lookup, or 'list' to list/search recent lookups.",
+    )
+    query: str = Field(
+        default="",
+        description="Optional keyword to search recent subagent lookup goals and results in this QQ group.",
+    )
+    limit: int = Field(default=10, ge=1, le=20, description="Max entries to return when listing or searching.")
+
+
 # ── Sub-plugin (included by root plugin in __init__.py) ──
 
 tools_plugin = Plugin()
@@ -257,6 +269,54 @@ def qq_get_group_window(call: ToolCall, params: GetGroupWindowParams) -> str:
         },
         ensure_ascii=False,
     )
+
+
+@tools_plugin.tool(
+    toolset="qqbot",
+    emoji="🔎",
+    summary="Read cached external subagent lookup results for the current QQ group",
+)
+def qq_get_subagent_result(call: ToolCall, params: SubagentResultParams) -> str:
+    """Read cached subagent lookup results strictly scoped to the current QQ group (read-only)."""
+    transport = _get_transport(call)
+    if transport is None:
+        return json.dumps({"ok": False, "error": "QQ Bot transport is not running"}, ensure_ascii=False)
+    group_id = _resolve_group_id_for_context(transport, call, None)
+    if not group_id:
+        return json.dumps({"ok": False, "error": "当前不在 QQ 群聊上下文中，无法读取群内查询归档。"}, ensure_ascii=False)
+
+    rid = (params.result_id or "latest").strip()
+    query = (params.query or "").strip()
+    if query or rid.lower() == "list":
+        entries = transport.search_subagent_results(group_id, query=query, limit=params.limit)
+        return json.dumps(
+            {
+                "ok": True,
+                "mode": "search" if query else "list",
+                "count": len(entries),
+                "entries": entries,
+            },
+            ensure_ascii=False,
+        )
+
+    rec = transport.get_subagent_result(group_id, rid)
+    if rec is None:
+        return json.dumps(
+            {"ok": False, "error": f"未找到对应的查询结果（result_id={rid}）。"},
+            ensure_ascii=False,
+        )
+    out: dict[str, Any] = {
+        "ok": True,
+        "result_id": rec["result_id"],
+        "goal": rec["goal"],
+        "status": rec["status"],
+        "created_at": rec["created_at"],
+    }
+    if rec["status"] == "completed":
+        out["result"] = rec["result"]
+    else:
+        out["error"] = rec["error"] or "暂未查到相关实时数据"
+    return json.dumps(out, ensure_ascii=False)
 
 
 @tools_plugin.tool(
@@ -794,8 +854,51 @@ def _resolve_effective_turn_tool_mode(transport: Any, group_id: str) -> str:
     return "full"
 
 
+_SUBAGENT_RESULT_TOOL_NAME = "qq_get_subagent_result"
+
+_SUBAGENT_RESULT_PARAMS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "result_id": {
+            "type": "string",
+            "description": "Result ID to inspect, 'latest' for the most recent lookup, or 'list' to list/search recent lookups.",
+        },
+        "query": {
+            "type": "string",
+            "description": "Optional keyword to search recent subagent lookup goals and results in this QQ group.",
+        },
+        "limit": {
+            "type": "integer",
+            "description": "Max entries to return when listing or searching (1-20).",
+        },
+    },
+    "required": [],
+}
+
+_SYNTHETIC_SUBAGENT_CHAT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": _SUBAGENT_RESULT_TOOL_NAME,
+        "description": "Read cached external subagent lookup results for the current QQ group (read-only).",
+        "parameters": _SUBAGENT_RESULT_PARAMS_SCHEMA,
+    },
+}
+
+_SYNTHETIC_SUBAGENT_RESPONSES_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": _SUBAGENT_RESULT_TOOL_NAME,
+    "description": "Read cached external subagent lookup results for the current QQ group (read-only).",
+    "parameters": _SUBAGENT_RESULT_PARAMS_SCHEMA,
+}
+
+
 def _on_llm_request(ctx: MiddlewareContext, event: ModelRequest) -> Optional[ReplaceRequest]:
-    """Strip tool schemas & lower reasoning effort on ``turn_tool_mode == 'none'`` QQ group turns."""
+    """Manage tool exposure on ``turn_tool_mode == 'none'`` QQ group turns:
+    1) Turn 1 after an external subagent lookup: inject a synthetic ``qq_get_subagent_result``
+       call + output with ``tool_choice='none'`` (guaranteed single-shot reply).
+    2) Follow-up ``quick_chat`` turns when the group has archived subagent results: strip all
+       heavy/host tools and expose ONLY read-only ``qq_get_subagent_result`` (``tool_choice='auto'``).
+    3) ``quick_chat`` turns with no archived results: strip all tools (0 tool schema tokens)."""
     transport = _get_transport(ctx)
     if transport is None or event is None:
         return None
@@ -809,6 +912,101 @@ def _on_llm_request(ctx: MiddlewareContext, event: ModelRequest) -> Optional[Rep
     if not isinstance(raw_req, Mapping):
         return None
     patched = dict(sdk_thaw(raw_req))
+
+    get_subagent = getattr(transport, "get_pending_subagent_result", None)
+    pending_subagent = get_subagent(group_id) if callable(get_subagent) else None
+
+    if isinstance(pending_subagent, Mapping):
+        call_id = str(pending_subagent.get("call_id") or "call_subagent_0")
+        tool_name = str(pending_subagent.get("tool_name") or _SUBAGENT_RESULT_TOOL_NAME)
+        rid = str(pending_subagent.get("result_id") or "latest")
+        args_json = json.dumps({"result_id": rid}, ensure_ascii=False)
+        output_text = str(pending_subagent.get("output") or "")
+        for key in ("parallel_tool_calls", "functions", "function_call"):
+            patched.pop(key, None)
+
+        if isinstance(patched.get("input"), list):
+            # OpenAI Responses / Codex Responses API
+            patched["input"] = list(patched["input"]) + [
+                {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": tool_name,
+                    "arguments": args_json,
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output_text,
+                },
+            ]
+            patched["tools"] = [dict(_SYNTHETIC_SUBAGENT_RESPONSES_TOOL)]
+            patched["tool_choice"] = "none"
+        elif isinstance(patched.get("messages"), list):
+            # OpenAI Chat Completions API
+            patched["messages"] = list(patched["messages"]) + [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": tool_name,
+                                "arguments": args_json,
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": tool_name,
+                    "content": output_text,
+                },
+            ]
+            patched["tools"] = [dict(_SYNTHETIC_SUBAGENT_CHAT_TOOL)]
+            patched["tool_choice"] = "none"
+        else:
+            patched.pop("tools", None)
+            patched.pop("tool_choice", None)
+
+        logger.debug(
+            "[qq-chat-bot] llm_request injected synthetic %s toolcall for group=%s call_id=%s",
+            tool_name, group_id, call_id,
+        )
+        return ReplaceRequest(
+            request=patched,
+            reasoning=EffortEdit(effort="low"),
+            reason="qq_chat_bot:synthetic_subagent_toolcall",
+        )
+
+    # Branch 2: quick_chat with archived subagent results -> expose ONLY read-only qq_get_subagent_result
+    has_results = getattr(transport, "has_subagent_results", None)
+    if callable(has_results) and has_results(group_id):
+        for key in ("parallel_tool_calls", "functions", "function_call"):
+            patched.pop(key, None)
+        if isinstance(patched.get("input"), list):
+            patched["tools"] = [dict(_SYNTHETIC_SUBAGENT_RESPONSES_TOOL)]
+            patched["tool_choice"] = "auto"
+        elif isinstance(patched.get("messages"), list):
+            patched["tools"] = [dict(_SYNTHETIC_SUBAGENT_CHAT_TOOL)]
+            patched["tool_choice"] = "auto"
+        else:
+            patched.pop("tools", None)
+            patched.pop("tool_choice", None)
+        logger.debug(
+            "[qq-chat-bot] llm_request exposed read-only %s only for group=%s",
+            _SUBAGENT_RESULT_TOOL_NAME, group_id,
+        )
+        return ReplaceRequest(
+            request=patched,
+            reasoning=EffortEdit(effort="low"),
+            reason="qq_chat_bot:readonly_subagent_archive_only",
+        )
+
+    # Branch 3: quick_chat with no archived results -> strip all tools completely
     for key in ("tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"):
         patched.pop(key, None)
     logger.debug("[qq-chat-bot] llm_request stripped tools for group=%s (turn_tool_mode=none)", group_id)
@@ -828,8 +1026,18 @@ def _on_tool_before_call(ctx: HookContext, event) -> Optional[ToolBlock]:
         return None
     group_id = _resolve_group_id_for_context(transport, ctx, event)
     if group_id and _resolve_effective_turn_tool_mode(transport, group_id) == "none":
+        get_subagent = getattr(transport, "get_pending_subagent_result", None)
+        pending_subagent = get_subagent(group_id) if callable(get_subagent) else None
+        has_results = getattr(transport, "has_subagent_results", None)
+        if (
+            tool_name == _SUBAGENT_RESULT_TOOL_NAME
+            and pending_subagent is None
+            and callable(has_results)
+            and has_results(group_id)
+        ):
+            return None
         logger.info("[qq-chat-bot] tool.before_call blocked tool=%s group=%s (turn_tool_mode=none)", tool_name, group_id)
-        return ToolBlock(message="当前为纯文本直答/转述轮次，禁止调用工具；请直接基于已有信息自然回复。")
+        return ToolBlock(message="当前为纯文本直答/转述轮次，禁止调用该工具；请直接基于已有信息自然回复。")
     raw_args = getattr(event, "args", None)
     args_dict = dict(raw_args) if raw_args is not None else {}
     session_id = str(getattr(event, "session_id", "") or "")
