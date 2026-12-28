@@ -141,10 +141,12 @@ class PermissionManager:
         self._global_admins: set[str] = set()
         self._groups: dict[str, GroupPermConfig] = {}
 
-        # Active turn/session tracking for pre_tool_call & subagent_start
-        # session_id -> (group_id, member_openid, pinned)
-        self._session_context: dict[str, tuple[str, str, bool]] = {}
-        self._active_group_speaker: dict[str, str] = {}         # group_id -> member_openid
+        # Active turn/session tracking for pre_tool_call / tool hooks & subagent_start
+        # session_id -> (group_id, frozenset(actor_openids), pinned)
+        self._session_context: dict[str, tuple[str, frozenset[str], bool]] = {}
+        # group_id -> set of participating actor openids in the currently running turn
+        self._active_group_actors: dict[str, set[str]] = {}
+        self._active_group_speaker: dict[str, str] = {}         # legacy mirror: last speaker openid
 
         if self.state_path is not None:
             self._load_state()
@@ -279,7 +281,84 @@ class PermissionManager:
                 },
             }
 
-    # ── Session & subagent context binding ──
+    # ── Session & subagent context binding (turn-level monotonic least-privilege) ──
+
+    def reset_turn_actors(
+        self,
+        group_id: str,
+        starter_user_id: str,
+        *,
+        session_id: Optional[str] = None,
+    ) -> None:
+        """Start a fresh turn for *group_id* owned solely by *starter_user_id*."""
+        if not group_id:
+            return
+        uid = str(starter_user_id or "").strip()
+        actors = {uid} if uid else set()
+        with self._lock:
+            self._active_group_actors[group_id] = actors
+            self._active_group_speaker[group_id] = uid
+            if session_id:
+                self._session_context[str(session_id)] = (group_id, frozenset(actors), False)
+                if len(self._session_context) > 1024:
+                    self._session_context.pop(next(iter(self._session_context)))
+
+    def add_turn_actor(
+        self,
+        group_id: str,
+        user_id: str,
+        *,
+        session_id: Optional[str] = None,
+    ) -> None:
+        """Record an additional participant joining an in-flight turn (e.g. followup redirect/steer).
+
+        Monotonically expands ``turn_actors`` so any non-admin joining a turn immediately
+        downgrades the turn's effective privilege to sandbox, and an admin joining an
+        ordinary member's turn can NEVER escalate it.
+        """
+        if not group_id:
+            return
+        uid = str(user_id or "").strip()
+        with self._lock:
+            actors = self._active_group_actors.setdefault(group_id, set())
+            if uid:
+                actors.add(uid)
+                self._active_group_speaker[group_id] = uid
+            if session_id:
+                self._session_context[str(session_id)] = (group_id, frozenset(actors), False)
+                if len(self._session_context) > 1024:
+                    self._session_context.pop(next(iter(self._session_context)))
+
+    def clear_turn_actors(self, group_id: str) -> None:
+        """Clear active turn actors when a group's turn finishes."""
+        if not group_id:
+            return
+        with self._lock:
+            self._active_group_actors.pop(group_id, None)
+            self._active_group_speaker.pop(group_id, None)
+
+    def clear_turn_actors_for_session(self, session_id: str) -> None:
+        """Clear active turn actors for the group bound to a non-pinned parent *session_id*."""
+        if not session_id:
+            return
+        with self._lock:
+            ctx = self._session_context.get(str(session_id))
+            if ctx is None:
+                return
+            gid, _, pinned = ctx
+            if not pinned:
+                self._active_group_actors.pop(gid, None)
+                self._active_group_speaker.pop(gid, None)
+
+    def get_turn_actors(self, group_id: str) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._active_group_actors.get(group_id) or ())
+
+    def effective_actors_are_admin(self, group_id: str, actors: frozenset[str] | set[str]) -> bool:
+        """True ONLY when at least one actor is present AND every participating actor is admin."""
+        if not actors:
+            return False
+        return all(self.is_admin(uid, group_id=group_id) for uid in actors)
 
     def bind_group_turn(
         self,
@@ -289,27 +368,21 @@ class PermissionManager:
         session_id: Optional[str] = None,
         overwrite_speaker: bool = True,
     ) -> None:
-        if not group_id:
-            return
-        uid = str(user_id or "")
-        with self._lock:
-            if overwrite_speaker or group_id not in self._active_group_speaker:
-                self._active_group_speaker[group_id] = uid
-            if session_id:
-                self._session_context[str(session_id)] = (group_id, uid, False)
-                if len(self._session_context) > 1024:
-                    self._session_context.pop(next(iter(self._session_context)))
+        if overwrite_speaker:
+            self.reset_turn_actors(group_id, user_id, session_id=session_id)
+        else:
+            self.add_turn_actor(group_id, user_id, session_id=session_id)
 
     def inherit_subagent(self, parent_session_id: str, child_session_id: str) -> None:
         if not parent_session_id or not child_session_id:
             return
-        ctx = self.resolve_session_context(parent_session_id)
+        ctx = self.resolve_session_actors(parent_session_id)
         if ctx is not None:
-            gid, uid = ctx
+            gid, actors = ctx
             with self._lock:
-                # Pin the speaker snapshot at spawn time so a subsequent admin message in the
+                # Pin the actor set snapshot at spawn time so a subsequent admin message in the
                 # same group cannot escalate an in-flight ordinary member's subagent.
-                self._session_context[str(child_session_id)] = (gid, uid, True)
+                self._session_context[str(child_session_id)] = (gid, frozenset(actors), True)
 
     def _lookup_group_from_sessions_json(self, session_id: str) -> Optional[str]:
         if not session_id or not self.sessions_json_path or not self.sessions_json_path.exists():
@@ -332,24 +405,40 @@ class PermissionManager:
                 return None
         return None
 
-    def resolve_session_context(self, session_id: str) -> Optional[tuple[str, str]]:
+    def resolve_session_actors(self, session_id: str) -> Optional[tuple[str, frozenset[str]]]:
+        """Return ``(group_id, frozenset(active_actor_openids))`` for *session_id*."""
         if not session_id:
             return None
         with self._lock:
             ctx = self._session_context.get(str(session_id))
             if ctx is not None:
-                gid, cached_uid, pinned = ctx
+                gid, cached_actors, pinned = ctx
                 if pinned:
-                    return (gid, cached_uid)
-                live_uid = self._active_group_speaker.get(gid)
-                return (gid, live_uid if live_uid is not None else cached_uid)
+                    return (gid, cached_actors)
+                live_actors = self._active_group_actors.get(gid)
+                if live_actors is not None:
+                    return (gid, frozenset(live_actors))
+                return (gid, cached_actors)
         gid = self._lookup_group_from_sessions_json(str(session_id))
         if gid:
             with self._lock:
-                uid = self._active_group_speaker.get(gid, "")
-                self._session_context[str(session_id)] = (gid, uid, False)
-                return (gid, uid)
+                live_actors = frozenset(self._active_group_actors.get(gid) or ())
+                self._session_context[str(session_id)] = (gid, live_actors, False)
+                return (gid, live_actors)
         return None
+
+    def resolve_session_context(self, session_id: str) -> Optional[tuple[str, str]]:
+        """Compatibility helper returning ``(group_id, effective_single_or_non_admin_uid)``."""
+        res = self.resolve_session_actors(session_id)
+        if res is None:
+            return None
+        gid, actors = res
+        if not actors:
+            return (gid, "")
+        for uid in sorted(actors):
+            if not self.is_admin(uid, group_id=gid):
+                return (gid, uid)
+        return (gid, next(iter(sorted(actors))))
 
     # ── Tool interception (pre_tool_call) ──
 
@@ -520,11 +609,13 @@ class PermissionManager:
             return None
 
         if group_id is None:
-            ctx = self.resolve_session_context(session_id)
+            ctx = self.resolve_session_actors(session_id)
             if ctx is None:
                 return None  # Not a QQ group session (e.g. DM, CLI, WeCom, Feishu)
-            group_id, user_id = ctx
-        user_id = str(user_id or "")
+            group_id, actors = ctx
+        else:
+            uid = str(user_id or "").strip()
+            actors = frozenset({uid}) if uid else self.get_turn_actors(group_id)
 
         mode = self.effective_mode(group_id)
         if mode == "host":
@@ -534,7 +625,7 @@ class PermissionManager:
                 "action": "block",
                 "message": f"当前 QQ 群已禁止使用高危工具 `{tool_name}`（模式: none）。",
             }
-        if mode == "sandbox" and self.is_admin(user_id, group_id=group_id):
+        if mode == "sandbox" and self.effective_actors_are_admin(group_id, actors):
             return None
 
         # Sandboxed execution path (mode == "strict-sandbox" or non-admin in "sandbox")

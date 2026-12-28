@@ -145,7 +145,7 @@ def _token_ok():
     ("/v2/groups/", {"markdown_support": False}, {"content": "**notice**", "msg_type": 0}),
 ])
 async def test_standalone_text_payload(endpoint, extra, expected):
-    from qqbot_plugin.register import standalone_send
+    from qqbot_plugin.send import send_qqbot
 
     def post(url, payload):
         if "getAppAccessToken" in url:
@@ -159,7 +159,7 @@ async def test_standalone_text_payload(endpoint, extra, expected):
     config = _pconfig()
     config.extra.update(extra)
     with patch.dict("sys.modules", {"httpx": _token_client(post)}):
-        result = await standalone_send(config, "openid-1", "**notice**")
+        result = await send_qqbot(config, "openid-1", "**notice**")
 
     assert result["message_id"] == "text-mid"
     assert posted == [expected]

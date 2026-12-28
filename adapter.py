@@ -10,7 +10,6 @@ tries QQ's free ``asr_refer_text`` first, then the configured STT provider.
 
 from __future__ import annotations
 
-from pm import install_hint
 import asyncio
 import contextlib
 import json
@@ -20,10 +19,19 @@ import os
 import re
 import time
 import uuid
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, UTC
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Literal, Optional
 from urllib.parse import urlparse
+
+try:
+    from pm import install_hint
+except ImportError:
+    def install_hint(extra: str = "") -> str:  # type: ignore[misc]
+        return f"pip install {extra}".strip()
 
 try:
     import aiohttp
@@ -39,17 +47,172 @@ except ImportError:
     HTTPX_AVAILABLE = False
     httpx = None  # type: ignore[assignment]
 
-from gateway.config import Platform, PlatformConfig
-from gateway.platforms.base import (
-    gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt, SendResult,
-    cache_document_from_bytes_async, cache_image_from_bytes_async,
-)
-from gateway.platforms.event import MessageEvent, MessageType
-from gateway.platforms.helpers import strip_markdown
-from gateway.platforms.helpers import cancel_task, platform_http_client, send_chunks
-from hermes_constants import get_hermes_home
-from utils import atomic_json_write
-from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
+try:
+    from hermes_sdk.platform import (
+        ApprovalCard,
+        Attachment,
+        ChatInfo,
+        ClarifyCard,
+        Inbound,
+        Media,
+        Outbound,
+        PlatformSettings,
+        Receipt,
+    )
+    HERMES_SDK_AVAILABLE = True
+except ImportError:
+    HERMES_SDK_AVAILABLE = False
+
+    @dataclass(frozen=True)
+    class Attachment:  # type: ignore[no-redef]
+        path: str
+        mime_type: str
+        text_inlined: Optional[bool] = None
+
+    @dataclass(frozen=True)
+    class Inbound:  # type: ignore[no-redef]
+        chat_id: str
+        user_id: str
+        text: str
+        message_id: Optional[str] = None
+        thread_id: Optional[str] = None
+        chat_type: str = "dm"
+        chat_name: Optional[str] = None
+        user_name: Optional[str] = None
+        is_bot: bool = False
+        reply_to: Optional[str] = None
+        media: tuple[Attachment, ...] = ()
+        kind: str = "text"
+        user_id_alt: Optional[str] = None
+        allow_gateway_control: Optional[bool] = None
+        reply_expected: Optional[bool] = None
+        channel_prompt: Optional[str] = None
+        reply_to_text: Optional[str] = None
+        reply_to_author_id: Optional[str] = None
+        is_own_message: bool = False
+        acl_chat_id: Optional[str] = None
+
+    @dataclass(frozen=True)
+    class Media:  # type: ignore[no-redef]
+        kind: str
+        source: str
+        filename: Optional[str] = None
+        is_voice: bool = False
+
+    @dataclass(frozen=True)
+    class ApprovalCard:  # type: ignore[no-redef]
+        session_key: str
+        request_id: Optional[str]
+        actions: tuple[tuple[str, str, str], ...]
+
+    @dataclass(frozen=True)
+    class ClarifyCard:  # type: ignore[no-redef]
+        session_key: str
+        clarify_id: str
+        choices: tuple[str, ...]
+        multi_select: bool
+
+    @dataclass(frozen=True)
+    class Outbound:  # type: ignore[no-redef]
+        chat_id: str
+        text: str
+        reply_to: Optional[str] = None
+        thread_id: Optional[str] = None
+        payload: Any = None
+        metadata: Optional[dict[str, Any]] = None
+        origin: Optional[str] = None
+        interim: bool = False
+        plain_text: bool = False
+        origin_session_id: Optional[str] = None
+        delegated: bool = False
+
+    @dataclass(frozen=True)
+    class Receipt:  # type: ignore[no-redef]
+        success: bool
+        message_id: Optional[str] = None
+        error: Optional[str] = None
+        retry_after: Optional[float] = None
+        delivered_ids: tuple[str, ...] = ()
+        final: bool = True
+        uncertain: bool = False
+        never_sent: bool = False
+        link_fallback: bool = False
+        delivered_text: Optional[str] = None
+        permanent: bool = False
+        resume_token: Optional[str] = None
+
+    @dataclass(frozen=True)
+    class ChatInfo:  # type: ignore[no-redef]
+        name: str
+        kind: Literal["dm", "group", "channel", "forum"]
+
+    @dataclass(frozen=True)
+    class PlatformSettings:  # type: ignore[no-redef]
+        enabled: bool = True
+        token: Optional[str] = None
+        api_key: Optional[str] = None
+        home_channel: Any = None
+        reply_to_mode: str = "first"
+        typing_indicator: bool = True
+        typing_status_text: Optional[str] = None
+        extra: dict[str, Any] = field(default_factory=dict)
+
+try:
+    from gateway.platforms.base import (
+        gateway_trust_env,
+        cache_document_from_bytes_async,
+        cache_image_from_bytes_async,
+    )
+    from gateway.platforms.helpers import cancel_task, platform_http_client, send_chunks, strip_markdown
+    from gateway.platforms._shared import get_scoped_secret as _resolve_qq_secret
+    from hermes_constants import get_hermes_home
+    from utils import atomic_json_write
+except ImportError:
+    def gateway_trust_env() -> bool:  # type: ignore[misc]
+        return True
+
+    async def cache_document_from_bytes_async(data: bytes, filename: str) -> str:  # type: ignore[misc]
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=Path(filename).suffix or ".bin", delete=False) as f:
+            f.write(data)
+            return f.name
+
+    async def cache_image_from_bytes_async(data: bytes, ext: str) -> str:  # type: ignore[misc]
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=ext or ".jpg", delete=False) as f:
+            f.write(data)
+            return f.name
+
+    async def cancel_task(task: Optional[asyncio.Task]) -> None:  # type: ignore[misc]
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def platform_http_client() -> Any:  # type: ignore[misc]
+        return httpx.AsyncClient(timeout=DEFAULT_API_TIMEOUT) if httpx else None
+
+    async def send_chunks(chunks: list[str], send_one: Callable[[str], Awaitable[Any]]) -> Any:  # type: ignore[misc]
+        last = Receipt(success=True)
+        for chunk in chunks:
+            last = await send_one(chunk)
+            if not getattr(last, "success", False):
+                return last
+        return last
+
+    def strip_markdown(text: str) -> str:  # type: ignore[misc]
+        return text
+
+    def _resolve_qq_secret(name: str, default: str = "") -> str:  # type: ignore[misc]
+        return os.getenv(name, default)
+
+    def get_hermes_home() -> Path:  # type: ignore[misc]
+        return Path(os.getenv("HERMES_HOME") or (Path.home() / ".hermes"))
+
+    def atomic_json_write(path: Path, payload: Any, indent: Optional[int] = 2) -> None:  # type: ignore[misc]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=indent), encoding="utf-8")
+
 from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
     CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY,
@@ -65,14 +228,13 @@ from .group_window import GroupWindowStore
 from .humanize import HumanizeConfig, compute_typing_delay, split_chat_reply
 from .image_describer import ImageDescriber, VisionModelConfig
 from .permissions import PermissionManager
-from .proactive_judge import ProactiveConfig, ProactiveJudge
+from .proactive_judge import ActiveTurnContext, ProactiveConfig, ProactiveJudge
 from .reply_limiter import ReplyLimiter
-from .tools import set_active_adapter
+from .tools import transports
 from .keyboards import (
     ApprovalRequest, InlineKeyboard, InteractionEvent, approval_button_request_id, build_approval_keyboard,
     build_update_prompt_keyboard, parse_approval_button_data, parse_interaction_event,
     parse_update_prompt_button_data)
-from gateway.platforms._shared import get_scoped_secret as _resolve_qq_secret
 
 logger = logging.getLogger(__name__)
 
@@ -134,30 +296,87 @@ _QQ_GROUP_CHANNEL_PROMPT = (
     "- `身份:...` 表示对方在群里的权限/角色（如主人、管理员）。"
 )
 
+# Control commands ALWAYS bypass busy topic judgment & queueing and dispatch directly to Hermes.
+_CONTROL_COMMANDS = frozenset({
+    "stop", "new", "reset", "approve", "deny", "btw", "bg",
+    "qq-perm", "qq-proactive", "qq-heat", "qq-window", "qq-alias",
+})
 
-class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
-    """QQ Bot adapter backed by the official QQ Bot WebSocket Gateway + REST API."""
 
-    # QQ Bot API does not support editing sent messages.
+def _extract_slash_command_name(text: str) -> Optional[str]:
+    s = (text or "").strip()
+    if not s.startswith("/"):
+        return None
+    tok = s[1:].split(None, 1)[0].strip().lower()
+    return tok or None
+
+
+def _thaw_extra(value: Any) -> Any:
+    """Recursively convert ``hermes_sdk.PlatformSettings`` frozen ``MappingProxyType``/``tuple``
+    trees back into plain mutable ``dict``/``list`` structures."""
+    if isinstance(value, Mapping):
+        return {str(k): _thaw_extra(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw_extra(item) for item in value]
+    return value
+
+
+def extract_receipt_from_send_result(result: Any) -> Receipt:
+    """Convert a legacy dict / SendResult / Receipt into a ``hermes_sdk.platform.Receipt``."""
+    if isinstance(result, Receipt):
+        return result
+    if isinstance(result, dict):
+        ok = bool(result.get("success", False))
+        return Receipt(
+            success=ok,
+            message_id=str(result.get("message_id")) if result.get("message_id") else None,
+            error=str(result.get("error")) if result.get("error") else None,
+            never_sent=bool(result.get("never_sent", False)),
+        )
+    return Receipt(
+        success=bool(getattr(result, "success", False)),
+        message_id=getattr(result, "message_id", None),
+        error=getattr(result, "error", None),
+        link_fallback=bool(getattr(result, "link_fallback", False)),
+    )
+
+
+@dataclass
+class QueuedGroupTurn:
+    """Pending different-topic group @-mention waiting for the current turn to finish."""
+
+    group_id: str
+    d: dict[str, Any]
+    msg_id: str
+    clean_text: str
+    member: str
+    speaker_label: str
+    timestamp: str
+    intent: str = "task"
+    enqueued_at: float = field(default_factory=time.time)
+    merged_msg_ids: list[str] = field(default_factory=list)
+
+
+class QQTransport:
+    """QQ Bot transport implementing ``PlatformAdapter``, ``ProcessingTransport``,
+    ``DeleteTransport``, and ``TypingTransport`` for Hermes v1.1.0 ``hermes_sdk``."""
+
     SUPPORTS_MESSAGE_EDITING = False
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     ALLOW_ALL_ENV_PREFIX = "QQ"
     _TYPING_INPUT_SECONDS = 60  # input_notify duration reported to QQ
     _TYPING_DEBOUNCE_SECONDS = 50  # refresh before it expires
+    _MAX_QUEUE_PER_GROUP = 8
 
     # WS close codes that are unrecoverable → stop reconnecting.
     _FATAL_CLOSE_CODES = {
         4001: "invalid opcode", 4002: "invalid payload", 4010: "invalid shard",
         4011: "sharding required", 4012: "invalid API version", 4013: "invalid intent",
         4014: "intent not authorized", 4914: "offline/sandbox-only", 4915: "banned"}
-    # WS close codes that invalidate the session → clear it and re-identify on
-    # the next Hello. 4009 (connection timeout) is deliberately absent: it is
-    # resumable per the QQ protocol and must keep session state.
     _SESSION_INVALID_CLOSE_CODES = {4006, 4007} | set(range(4900, 4914))
 
     @property
     def _log_tag(self) -> str:
-        """Log prefix including app_id for multi-instance disambiguation."""
         app_id = getattr(self, "_app_id", None)
         return f"QQBot:{app_id}" if app_id else "QQBot"
 
@@ -167,25 +386,54 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 fut.set_exception(RuntimeError(reason))
         self._pending_responses.clear()
 
+    def _set_fatal_error(self, code: str, message: str, *, retryable: bool = True) -> None:
+        self._fatal_error_code = code
+        self._fatal_error_message = message
+        self.has_fatal_error = True
+        if self._report_failure is not None:
+            self._create_task(self._report_failure(message, retryable=retryable))
+
     def _mark_transport_disconnected(self) -> None:
-        """Mark QQ WS down without stopping the reconnect loop (base's _running
-        doubles as lifecycle flag; the listener must survive transient drops)."""
         if self.has_fatal_error:
             return
-        self._write_runtime_status_safe(
-            "disconnected", platform_state="disconnected", error_code=None, error_message=None)
+        if self._report_status is not None:
+            self._create_task(self._report_status("retrying", "WebSocket disconnected"))
+
+    def _mark_connected(self) -> None:
+        self._running = True
+        self.has_fatal_error = False
+        if self._report_status is not None:
+            self._create_task(self._report_status("connected", None))
+
+    def _mark_disconnected(self) -> None:
+        self._running = False
 
     @property
     def is_connected(self) -> bool:
         """Return True only when the QQ WebSocket transport is usable."""
         return bool(self._running and self._ws and not self._ws.closed)
 
-    def __init__(self, config: PlatformConfig):
-        super().__init__(config, Platform(PLATFORM_NAME))
+    def __init__(self, settings: Any, *, services: Any = None):
+        self.config = settings
+        self.services = services
+        self._running = False
+        self.has_fatal_error = False
+        self._fatal_error_code: Optional[str] = None
+        self._fatal_error_message: Optional[str] = None
+        self._dispatch: Optional[Callable[[Inbound], Awaitable[None]]] = None
+        self._report_failure: Optional[Callable[..., Awaitable[None]]] = None
+        self._report_status: Optional[Callable[..., Awaitable[None]]] = None
+        self._authorized: Optional[Callable[..., Awaitable[bool]]] = None
+        self._intake_allowed: Optional[Callable[..., Awaitable[bool]]] = None
 
-        extra = config.extra or {}
-        self._app_id = str(extra.get("app_id") or _resolve_qq_secret("QQ_APP_ID", "")).strip()
-        self._client_secret = str(extra.get("client_secret") or _resolve_qq_secret("QQ_CLIENT_SECRET", "")).strip()
+        profiles = getattr(services, "profiles", None) if services is not None else None
+        self._profile_name = str(getattr(profiles, "current", None) or "default")
+
+        raw_extra = getattr(settings, "extra", None) or {}
+        extra = _thaw_extra(raw_extra) if isinstance(raw_extra, Mapping) else {}
+        self._extra: dict[str, Any] = extra
+        self._app_id = str(extra.get("app_id") or self._read_secret("QQ_APP_ID")).strip()
+        self._client_secret = str(extra.get("client_secret") or self._read_secret("QQ_CLIENT_SECRET")).strip()
         self._markdown_support = bool(extra.get("markdown_support", True))
         self._dm_policy = str(extra.get("dm_policy", "pairing")).strip().lower()
         self._allow_from = _coerce_list(extra.get("allow_from") or extra.get("allowFrom"))
@@ -197,48 +445,43 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._http_client: Optional[httpx.AsyncClient] = None
         self._listen_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
-        self._heartbeat_interval: float = 30.0  # seconds, updated by Hello
-        # Monotonic timestamp of the last op-11 heartbeat ACK, reset on every Hello.
-        # A half-open socket keeps accepting op-1 sends, so its ACK going stale is the
-        # only observable that changes (#19821).
+        self._heartbeat_interval: float = 30.0
         self._last_ack_at: Optional[float] = None
         self._session_id: Optional[str] = None
         self._last_seq: Optional[int] = None
-        self._chat_type_map: dict[str, str] = {}  # chat_id → "c2c"|"group"|"guild"|"dm"
-        self._pending_responses: dict[str, asyncio.Future] = {}  # request/response correlation
-        self._seen_message_ids: dict[str, float] = {}  # inbound message_id → seen_at (time.time())
+        self._chat_type_map: dict[str, str] = {}
+        self._pending_responses: dict[str, asyncio.Future] = {}
+        self._seen_message_ids: dict[str, float] = {}
         self._seen_message_order: list[str] = []
-        self._dedup_state_path = get_hermes_home() / "qqbot_seen_message_ids.json"
+        hermes_home = self._resolve_hermes_home()
+        self._dedup_state_path = hermes_home / "qqbot_seen_message_ids.json"
         self._load_seen_message_ids()
-        self._last_msg_id: dict[str, str] = {}  # last inbound message ID per chat (send_typing)
-        self._typing_sent_at: dict[str, float] = {}  # typing debounce: chat_id → last send_typing ts
+        self._last_msg_id: dict[str, str] = {}
+        self._typing_sent_at: dict[str, float] = {}
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
         self._token_lock = asyncio.Lock()
 
-        # Inline-keyboard interaction routing: invoked for every INTERACTION_CREATE
-        # after the adapter ACKed it. Defaults to the approval/update-prompt
-        # dispatcher; override via set_interaction_callback() (None drops clicks).
         self._interaction_callback: Optional[Callable[[InteractionEvent], Awaitable[None]]] = (
             self._default_interaction_dispatch)
 
-        # Enhanced group sliding window, proactive Judge LLM, and reply limiter
-        gw_raw = extra.get("group_window") if isinstance(extra.get("group_window"), dict) else {}
+        # Enhanced group sliding window, pure-SystemOne proactive Judge, and reply limiter
+        gw_raw = extra.get("group_window") if isinstance(extra.get("group_window"), Mapping) else {}
         gw_persist = bool(gw_raw.get("persist", True))
         self.group_window = GroupWindowStore(
             enabled=bool(gw_raw.get("enabled", True)),
             max_messages=int(gw_raw.get("max_messages", 20)),
             ttl_seconds=int(gw_raw.get("ttl_seconds", 1800)),
-            persist_path=(get_hermes_home() / "qq_chat_bot_windows.json") if gw_persist else None,
+            persist_path=(hermes_home / "qq_chat_bot_windows.json") if gw_persist else None,
         )
         proactive_cfg = ProactiveConfig.from_dict(extra.get("proactive"))
         self.proactive_judge = ProactiveJudge(
             proactive_cfg,
-            runtime_state_path=get_hermes_home() / "qq_chat_bot_runtime.json",
+            runtime_state_path=hermes_home / "qq_chat_bot_runtime.json",
         )
         vision_cfg = VisionModelConfig.resolve(
             proactive_cfg.vision_model,
-            hermes_config_path=get_hermes_home() / "config.yaml",
+            hermes_config_path=hermes_home / "config.yaml",
             fallback_base_url=proactive_cfg.judge_model.base_url,
             fallback_api_key_env=proactive_cfg.judge_model.api_key_env,
             fallback_api_key=proactive_cfg.judge_model.api_key,
@@ -251,15 +494,20 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         )
         self._latest_group_event: dict[str, dict[str, Any]] = {}
         self._blocked_group_log_ts: dict[str, float] = {}
-        self._quote_msg_ids: dict[str, None] = {}       # @-mentioned task msg_ids that should quote source
-        self._proactive_msg_ids: dict[str, None] = {}   # proactive group msg_ids that must send without msg_id/quote
+        self._quote_msg_ids: dict[str, None] = {}
+        self._proactive_msg_ids: dict[str, None] = {}
         self.humanize_cfg = HumanizeConfig.from_dict(extra.get("humanize"))
-        self._active_group_intent: dict[str, str] = {}  # group_id -> "chat" | "task"
+        self._active_group_intent: dict[str, str] = {}
         self._pending_intent_tasks: dict[str, tuple[str, asyncio.Task[str]]] = {}
-        self._member_aliases_path = get_hermes_home() / "qq_chat_bot_aliases.json"
+
+        # Active turn tracking & different-topic FIFO queue per group
+        self._active_turns: dict[str, ActiveTurnContext] = {}
+        self._queued_group_turns: dict[str, deque[QueuedGroupTurn]] = {}
+
+        self._member_aliases_path = hermes_home / "qq_chat_bot_aliases.json"
         self._config_member_aliases: dict[str, str] = {}
         raw_aliases = extra.get("member_aliases")
-        if isinstance(raw_aliases, dict):
+        if isinstance(raw_aliases, Mapping):
             for k, v in raw_aliases.items():
                 ks, vs = str(k or "").strip().upper(), str(v or "").strip()
                 if ks and vs:
@@ -269,19 +517,50 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._load_member_aliases()
 
         super_admins = _coerce_list(extra.get("super_admins") or extra.get("superAdmins"))
-        perm_raw = extra.get("permissions") if isinstance(extra.get("permissions"), dict) else {}
+        perm_raw = extra.get("permissions") if isinstance(extra.get("permissions"), Mapping) else {}
         self.permissions = PermissionManager(
             super_admins=super_admins,
             default_mode=str(perm_raw.get("default_mode") or "sandbox"),
             sandbox_container=str(perm_raw.get("sandbox_container") or "qq-sandbox"),
             sandbox_workdir=Path(str(perm_raw.get("sandbox_workdir") or "/tmp/qq-sandbox")),
-            skills_dir=get_hermes_home() / "skills",
-            state_path=get_hermes_home() / "qq_chat_bot_permissions.json",
-            sessions_json_path=get_hermes_home() / "sessions" / "sessions.json",
+            skills_dir=hermes_home / "skills",
+            state_path=hermes_home / "qq_chat_bot_permissions.json",
+            sessions_json_path=hermes_home / "sessions" / "sessions.json",
             agy_bridge_cmd=perm_raw.get("agy_bridge_cmd", "/home/ubuntu/.local/bin/qq-agy-exec"),
             agy_sandbox_workdir=Path(str(perm_raw.get("agy_sandbox_workdir") or "/var/tmp/qq-agy-sandbox/workspace")),
         )
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _read_secret(self, name: str, default: str = "") -> str:
+        if self.services is not None:
+            secrets = getattr(self.services, "secrets", None)
+            if secrets is not None and callable(getattr(secrets, "get", None)):
+                val = secrets.get(name)
+                if val is not None and str(val).strip():
+                    return str(val).strip()
+        return str(_resolve_qq_secret(name, default) or default).strip()
+
+    def _resolve_hermes_home(self) -> Path:
+        if self.services is not None:
+            state = getattr(self.services, "state", None)
+            if state is not None and getattr(state, "data_dir", None):
+                return Path(state.data_dir)
+        return get_hermes_home()
+
+    def _is_dm_intake_allowed(self, user_id: str) -> bool:
+        if self._dm_policy == "disabled":
+            return False
+        if self._dm_policy == "allowlist":
+            return self._entry_matches(self._allow_from, user_id)
+        return True
+
+    def _is_group_allowed(self, group_id: str, user_id: str = "") -> bool:
+        del user_id
+        if self._group_policy == "disabled":
+            return False
+        if self._group_policy == "allowlist":
+            return self._entry_matches(self._group_allow_from, group_id)
+        return True
 
     # ── Properties ──
 
@@ -289,11 +568,26 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     def name(self) -> str:
         return "QQBot"
 
-    # ── Connection lifecycle ──
+    # ── Connection lifecycle (PlatformAdapter) ──
 
-    async def connect(self, *, is_reconnect: bool = False) -> bool:
-        """Authenticate, obtain gateway URL, and open the WebSocket. ``is_reconnect``
-        is accepted for interface conformance only (QQBot has no server-side update queue)."""
+    async def connect(
+        self,
+        dispatch: Optional[Callable[[Inbound], Awaitable[None]]] = None,
+        *,
+        report_failure: Optional[Callable[..., Awaitable[None]]] = None,
+        is_reconnect: bool = False,
+        report_status: Optional[Callable[..., Awaitable[None]]] = None,
+        authorized: Optional[Callable[..., Awaitable[bool]]] = None,
+        intake_allowed: Optional[Callable[..., Awaitable[bool]]] = None,
+    ) -> bool:
+        """Authenticate, obtain gateway URL, and open the WebSocket."""
+        del is_reconnect
+        self._dispatch = dispatch
+        self._report_failure = report_failure
+        self._report_status = report_status
+        self._authorized = authorized
+        self._intake_allowed = intake_allowed
+
         for ok, code, what, hint in (
             (AIOHTTP_AVAILABLE, "qq_missing_dependency", "aiohttp not installed",
              f". Run: {install_hint('messaging')}"),
@@ -306,34 +600,26 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 logger.warning("[%s] %s%s", self._log_tag, message, hint)
                 return False
 
-        if not self._acquire_platform_lock("qqbot-appid", self._app_id, "QQBot app ID"):
-            return False
-
         try:
-            # Tighter keepalive pool so idle CLOSE_WAIT sockets drain faster behind proxies.
-            # See #18451.
             self._http_client = platform_http_client()
-
             await self._open_gateway_ws(log_url=True)
+            self._mark_connected()
             self._listen_task = asyncio.create_task(self._listen_loop())
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
-            self._mark_connected()
             self._loop = asyncio.get_running_loop()
-            set_active_adapter(self)
-            logger.info("[%s] Connected", self._log_tag)
-            self._wire_plugin_handlers(None)
+            transports.register(self, profile=self._profile_name)
+            logger.info("[%s] Connected (profile=%s)", self._log_tag, self._profile_name)
             return True
         except Exception as exc:
-            message = f"QQ startup failed: {(shown := describe_connect_proxy_error(exc, _ws_proxy())) or exc}"  # may echo a proxy secret
+            message = f"QQ startup failed: {(shown := describe_connect_proxy_error(exc, _ws_proxy())) or exc}"
             self._set_fatal_error("qq_connect_error", message, retryable=True)
             logger.error("[%s] %s", self._log_tag, message, exc_info=not shown)
             await self._cleanup()
-            self._release_platform_lock()
             return False
 
     async def disconnect(self) -> None:
         self._running = False
-        set_active_adapter(None)
+        transports.unregister(self, profile=self._profile_name)
         for gid in list(self._latest_group_event.keys()):
             self.proactive_judge.cancel_debounce(gid)
         for task in list(self._pending_image_tasks.values()):
@@ -345,8 +631,62 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         await cancel_task(self._heartbeat_task)
         self._listen_task = self._heartbeat_task = None
         await self._cleanup()
-        self._release_platform_lock()
+        with contextlib.suppress(Exception):
+            await self.proactive_judge.aclose()
         logger.info("[%s] Disconnected", self._log_tag)
+
+    # ── ProcessingTransport lifecycle hooks (exact turn start/end from Hermes) ──
+
+    async def processing_started(self, chat_id: str, message_id: Optional[str]) -> None:
+        """Called by Hermes ``PluginAdapter`` when a turn begins processing."""
+        if not chat_id or self._guess_chat_type(chat_id) != "group":
+            return
+        self.proactive_judge.mark_busy(chat_id)
+        if chat_id not in self._active_turns:
+            self._active_turns[chat_id] = ActiveTurnContext(
+                turn_id=uuid.uuid4().hex[:10],
+                group_id=chat_id,
+                msg_id=str(message_id or ""),
+                speaker_id="",
+                speaker_label="群友",
+                trigger_text="",
+                intent=self._active_group_intent.get(chat_id, "task"),
+            )
+
+    async def processing_finished(
+        self,
+        chat_id: str,
+        message_id: Optional[str],
+        outcome: Literal["success", "failure", "cancelled"] = "success",
+    ) -> None:
+        """Called by Hermes ``PluginAdapter`` when a turn finishes (success/failure/cancelled).
+
+        Clears active turn state + turn_actors, then drains the next queued different-topic
+        @-mention (FIFO) or re-schedules proactive Judge if non-@ messages arrived while busy.
+        """
+        del message_id, outcome
+        if not chat_id or self._guess_chat_type(chat_id) != "group":
+            return
+        self._active_turns.pop(chat_id, None)
+        self.proactive_judge.mark_idle(chat_id)
+        self.permissions.clear_turn_actors(chat_id)
+
+        # Drain next queued different-topic @-mention (FIFO)
+        if await self._drain_next_queued_turn(chat_id):
+            return
+
+        # Otherwise re-evaluate unread non-@ messages that arrived while busy
+        if (
+            self.proactive_judge.consume_pending_recheck(chat_id)
+            and self.proactive_judge.effective_enabled(chat_id)
+            and self.proactive_judge.effective_heat(chat_id) > 0
+        ):
+            recheck_delay = min(float(self.proactive_judge.config.busy_debounce_seconds), 2.0)
+            self.proactive_judge.schedule_debounced(
+                chat_id,
+                lambda gid=chat_id: self._run_proactive_judge(gid),
+                delay_seconds=recheck_delay,
+            )
 
     async def _close_ws(self) -> None:
         """Close the WebSocket + its aiohttp session (keeps _http_client alive)."""
@@ -728,13 +1068,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         rand = int(uuid.uuid4().hex[:4], 16)
         return (time_part ^ rand) % 65536
 
-    # ── Inbound message handling ──
+    # ── Inbound message dispatch (PlatformAdapter) ──
 
-    async def handle_message(self, event: MessageEvent) -> None:
-        """Cache the last message ID per chat, then delegate to base."""
-        if event.message_id and event.source.chat_id:
-            self._last_msg_id[event.source.chat_id] = event.message_id
-        await super().handle_message(event)
+    async def _dispatch_inbound(self, inbound: Inbound) -> None:
+        """Cache last inbound message ID per chat, then forward to Hermes ``dispatch``."""
+        if inbound.message_id and inbound.chat_id:
+            self._last_msg_id[inbound.chat_id] = inbound.message_id
+        if self._dispatch is not None:
+            await self._dispatch(inbound)
 
     def _load_seen_message_ids(self) -> None:
         try:
@@ -878,10 +1219,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return False
 
     def _update_prompt_session_key(self, event: InteractionEvent, chat: str) -> str:
-        """Session key an update-prompt click is authorized against, built by the ONE key builder so
-        it carries the profile namespace (a hard-coded ``agent:main:`` prefix never matched a
-        multiplexed secondary bot's lane). No participant: ``c2c`` authorizes on chat == operator."""
-        return self._source_session_key(self.build_source(chat_id=chat, chat_type=event.scene))
+        """Session key an update-prompt click is authorized against."""
+        ns = "main" if self._profile_name in ("", "default") else self._profile_name
+        return f"agent:{ns}:qqbot:{event.scene}:{chat}"
 
     async def _default_interaction_dispatch(self, event: InteractionEvent) -> None:
         """Default interaction callback: ``approve:<session_key>:<decision>`` →
@@ -1165,8 +1505,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         if mentioned:
             self.proactive_judge.cancel_debounce(group_openid)
-            await self._dispatch_group_to_main(
-                d, msg_id, display_text, member, timestamp, is_proactive=False
+            await self._route_direct_group_mention(
+                d, msg_id, display_text, member, speaker_label, timestamp
             )
             return
 
@@ -1174,9 +1514,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self.proactive_judge.effective_enabled(group_openid)
             and self.proactive_judge.effective_heat(group_openid) > 0
         ):
+            delay = (
+                self.proactive_judge.config.busy_debounce_seconds
+                if group_openid in self._active_turns
+                else None
+            )
             self.proactive_judge.schedule_debounced(
                 group_openid,
                 lambda gid=group_openid: self._run_proactive_judge(gid),
+                delay_seconds=delay,
             )
 
     async def _handle_group_message(self, d, msg_id, content, author, timestamp) -> None:
@@ -1232,9 +1578,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self.proactive_judge.effective_enabled(group_openid)
                 and self.proactive_judge.effective_heat(group_openid) > 0
             ):
+                delay = (
+                    self.proactive_judge.config.busy_debounce_seconds
+                    if group_openid in self._active_turns
+                    else None
+                )
                 self.proactive_judge.schedule_debounced(
                     group_openid,
                     lambda gid=group_openid: self._run_proactive_judge(gid),
+                    delay_seconds=delay,
                 )
             return
 
@@ -1258,13 +1610,211 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 attachments=window_atts,
             )
         self.proactive_judge.cancel_debounce(group_openid)
-        await self._dispatch_group_to_main(
-            d, msg_id, display_text, member, timestamp, is_proactive=False
+        await self._route_direct_group_mention(
+            d, msg_id, display_text, member, speaker_label, timestamp
         )
+
+    @staticmethod
+    def _is_control_command(text: str) -> bool:
+        cmd = _extract_slash_command_name(text)
+        return cmd in _CONTROL_COMMANDS if cmd else False
+
+    async def _route_direct_group_mention(
+        self,
+        d: dict[str, Any],
+        msg_id: str,
+        display_text: str,
+        member: str,
+        speaker_label: str,
+        timestamp: str,
+    ) -> None:
+        """Route a direct @-mention: control commands always bypass; busy groups consult Judge
+        for followup (interrupt/redirect) vs new_topic (queue)."""
+        group_openid = str(d.get("group_openid", ""))
+        if self._is_control_command(display_text):
+            await self._dispatch_group_to_main(
+                d, msg_id, display_text, member, timestamp,
+                is_proactive=False, is_control_cmd=True,
+            )
+            return
+
+        active_turn = self._active_turns.get(group_openid)
+        if active_turn is None:
+            await self._dispatch_group_to_main(
+                d, msg_id, display_text, member, timestamp, is_proactive=False
+            )
+            return
+
+        await self._await_pending_group_images(group_openid)
+        delivered, undelivered = self.group_window.get_judge_view(group_openid)
+        current_entry = self.group_window.get_entry_by_msg_id(group_openid, msg_id)
+        decision = await self.proactive_judge.evaluate_while_busy(
+            group_openid,
+            active_turn,
+            delivered,
+            undelivered,
+            is_direct_mention=True,
+            current_msg=current_entry or f"{speaker_label}: {display_text}",
+        )
+        logger.info(
+            "[%s] Busy @-mention judge group=%s relation=%s conf=%.2f intent=%s degraded=%s reason=%s",
+            self._log_tag, group_openid, decision.relation, decision.confidence,
+            decision.intent, decision.degraded, decision.reason,
+        )
+        if decision.relation == "followup":
+            # Anyone can interrupt when Judge determines it's a followup; monotonically add actor
+            # so mixed-actor turns downgrade to least-privilege (never escalate).
+            self.permissions.add_turn_actor(group_openid, member)
+            await self._dispatch_group_to_main(
+                d, msg_id, display_text, member, timestamp,
+                is_proactive=False,
+                selected_seqs=decision.relevant_seqs,
+                turn_intent=decision.intent,
+                is_followup=True,
+            )
+            return
+
+        await self._enqueue_group_turn(
+            group_openid, d, msg_id, display_text, member, speaker_label, timestamp,
+            intent=decision.intent,
+        )
+
+    async def _enqueue_group_turn(
+        self,
+        group_openid: str,
+        d: dict[str, Any],
+        msg_id: str,
+        clean_text: str,
+        member: str,
+        speaker_label: str,
+        timestamp: str,
+        *,
+        intent: str = "task",
+    ) -> None:
+        """Queue a different-topic @-mention without interrupting the active turn or consuming
+        window entries yet. Merges consecutive @-mentions from the same sender."""
+        q = self._queued_group_turns.setdefault(group_openid, deque())
+        if q and q[-1].member == member:
+            prev = q[-1]
+            prev.clean_text = f"{prev.clean_text}\n{clean_text}".strip() if prev.clean_text else clean_text
+            prev.d = d
+            prev.msg_id = msg_id
+            prev.timestamp = timestamp
+            if intent == "task":
+                prev.intent = "task"
+            if msg_id:
+                prev.merged_msg_ids.append(msg_id)
+            logger.info(
+                "[%s] Merged consecutive queued @-mention group=%s member=%s queue_len=%d",
+                self._log_tag, group_openid, member[-6:], len(q),
+            )
+            return
+
+        if len(q) >= self._MAX_QUEUE_PER_GROUP:
+            dropped = q.popleft()
+            logger.warning(
+                "[%s] Queue full for group=%s (cap=%d); dropped oldest queued msg_id=%s",
+                self._log_tag, group_openid, self._MAX_QUEUE_PER_GROUP, dropped.msg_id,
+            )
+
+        q.append(
+            QueuedGroupTurn(
+                group_id=group_openid,
+                d=d,
+                msg_id=msg_id,
+                clean_text=clean_text,
+                member=member,
+                speaker_label=speaker_label,
+                timestamp=timestamp,
+                intent=intent,
+                merged_msg_ids=[msg_id] if msg_id else [],
+            )
+        )
+        logger.info(
+            "[%s] Queued different-topic @-mention group=%s member=%s msg_id=%s queue_len=%d",
+            self._log_tag, group_openid, member[-6:], msg_id, len(q),
+        )
+
+        # Optional lightweight queue ack (ONLY for direct @-mentions; NEVER touches mark_idle!)
+        ack_text = str(getattr(self.proactive_judge.config, "queue_ack_text", "") or "").strip()
+        if ack_text:
+            try:
+                await self._send_group_text(group_openid, ack_text, reply_to=msg_id)
+            except Exception as exc:
+                logger.debug("[%s] Failed to send queue ack for group=%s: %s", self._log_tag, group_openid, exc)
+
+    async def _drain_next_queued_turn(self, group_openid: str) -> bool:
+        """Pop and dispatch the next queued different-topic @-mention for *group_openid*."""
+        q = self._queued_group_turns.get(group_openid)
+        if not q:
+            return False
+        next_turn = q.popleft()
+        if not q:
+            self._queued_group_turns.pop(group_openid, None)
+        logger.info(
+            "[%s] Draining queued turn group=%s member=%s msg_id=%s remaining=%d",
+            self._log_tag, group_openid, next_turn.member[-6:], next_turn.msg_id, len(q),
+        )
+        await self._dispatch_group_to_main(
+            next_turn.d,
+            next_turn.msg_id,
+            next_turn.clean_text,
+            next_turn.member,
+            next_turn.timestamp,
+            is_proactive=False,
+            turn_intent=next_turn.intent,
+        )
+        return True
 
     async def _run_proactive_judge(self, group_openid: str) -> None:
         await self._await_pending_group_images(group_openid)
         delivered, undelivered = self.group_window.get_judge_view(group_openid)
+
+        # Busy path: ask Judge whether non-@ messages are a followup to the active turn
+        active_turn = self._active_turns.get(group_openid)
+        if active_turn is not None:
+            if not undelivered:
+                return
+            if not (
+                self.proactive_judge.effective_enabled(group_openid)
+                and self.proactive_judge.effective_heat(group_openid) > 0
+            ):
+                return
+            decision = await self.proactive_judge.evaluate_while_busy(
+                group_openid,
+                active_turn,
+                delivered,
+                undelivered,
+                is_direct_mention=False,
+            )
+            logger.info(
+                "[%s] Busy proactive judge group=%s relation=%s conf=%.2f intent=%s degraded=%s reason=%s",
+                self._log_tag, group_openid, decision.relation, decision.confidence,
+                decision.intent, decision.degraded, decision.reason,
+            )
+            if decision.relation == "followup":
+                latest = self._latest_group_event.get(group_openid)
+                if not latest:
+                    return
+                self.permissions.add_turn_actor(group_openid, latest["member"])
+                await self._dispatch_group_to_main(
+                    latest["d"],
+                    latest["msg_id"],
+                    latest["content"],
+                    latest["member"],
+                    latest["timestamp"],
+                    is_proactive=True,
+                    selected_seqs=decision.relevant_seqs,
+                    turn_intent=decision.intent,
+                    is_followup=True,
+                )
+            elif decision.relation == "new_topic" or decision.degraded:
+                # Silent wait: do not interrupt, do not send ack, do not consume window;
+                # re-evaluate once processing_finished fires.
+                self.proactive_judge.mark_pending_recheck(group_openid)
+            return
+
+        # Idle path
         decision = await self.proactive_judge.evaluate(group_openid, delivered, undelivered)
         if decision.skipped_reason:
             logger.debug("[%s] Proactive judge skipped (%s) for group=%s", self._log_tag, decision.skipped_reason, group_openid)
@@ -1558,6 +2108,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         is_proactive: bool = False,
         selected_seqs: Optional[list[int]] = None,
         turn_intent: Optional[str] = None,
+        is_followup: bool = False,
+        is_control_cmd: bool = False,
     ) -> None:
         group_openid = str(d.get("group_openid", ""))
         speaker_label = self.resolve_speaker_label(member, group_id=group_openid)
@@ -1727,10 +2279,36 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             else:
                 final_text = current_line
 
-        self.permissions.bind_group_turn(group_openid, member, overwrite_speaker=False)
-        # Keep group marked busy until send() actually delivers the main model's reply
-        # (Hermes handle_message() returns immediately after enqueueing).
-        self.proactive_judge.mark_busy(group_openid)
+        if not is_control_cmd:
+            if is_followup:
+                self.permissions.add_turn_actor(group_openid, member)
+                if group_openid in self._active_turns and clean_text:
+                    cur = self._active_turns[group_openid]
+                    self._active_turns[group_openid] = ActiveTurnContext(
+                        turn_id=cur.turn_id,
+                        group_id=group_openid,
+                        msg_id=msg_id or cur.msg_id,
+                        speaker_id=cur.speaker_id or member,
+                        speaker_label=cur.speaker_label,
+                        trigger_text=f"{cur.trigger_text}\n[补充/{speaker_label}] {clean_text}".strip(),
+                        intent=turn_intent or cur.intent,
+                        is_proactive=cur.is_proactive,
+                        started_at=cur.started_at,
+                    )
+            else:
+                self.permissions.reset_turn_actors(group_openid, member)
+                self._active_turns[group_openid] = ActiveTurnContext(
+                    turn_id=uuid.uuid4().hex[:10],
+                    group_id=group_openid,
+                    msg_id=msg_id,
+                    speaker_id=member,
+                    speaker_label=speaker_label,
+                    trigger_text=clean_text,
+                    intent=turn_intent or self._active_group_intent.get(group_openid, "task"),
+                    is_proactive=is_proactive,
+                )
+            self.proactive_judge.mark_busy(group_openid)
+
         try:
             await self._ingest(
                 d, msg_id, final_text, ingest_attachments, timestamp,
@@ -1739,7 +2317,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 channel_prompt=None if is_slash_cmd else _QQ_GROUP_CHANNEL_PROMPT,
             )
         except Exception:
-            self.proactive_judge.mark_idle(group_openid)
+            if not is_control_cmd and not is_followup:
+                self._active_turns.pop(group_openid, None)
+                self.proactive_judge.mark_idle(group_openid)
+                self.permissions.clear_turn_actors(group_openid)
             raise
 
     async def _handle_guild_message(self, d, msg_id, content, author, timestamp) -> None:
@@ -1820,14 +2401,24 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return
 
         self._chat_type_map[chat_id] = qq_chat_type
-        event = MessageEvent(
-            source=self.build_source(chat_id=chat_id,** source_kwargs), text=text,
-            message_type=self._detect_message_type(image_urls, image_media_types), raw_message=d,
-            message_id=msg_id, media_urls=image_urls, media_types=image_media_types,
-            timestamp=self._parse_qq_timestamp(timestamp),
+        media_items = tuple(
+            Attachment(path=p, mime_type=mt)
+            for p, mt in zip(image_urls, image_media_types)
+        )
+        kind = self._detect_message_kind(image_urls, image_media_types)
+        inbound = Inbound(
+            chat_id=chat_id,
+            user_id=str(source_kwargs.get("user_id") or ""),
+            text=text,
+            message_id=msg_id,
+            chat_type=str(source_kwargs.get("chat_type") or "dm"),  # type: ignore[arg-type]
+            user_name=source_kwargs.get("user_name"),
+            is_bot=bool(source_kwargs.get("is_bot", False)),
+            media=media_items,
+            kind=kind,  # type: ignore[arg-type]
             channel_prompt=channel_prompt,
         )
-        await self.handle_message(event)
+        await self._dispatch_inbound(inbound)
 
     # ── Quoted-message handling ──
 
@@ -1875,20 +2466,20 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     # ── Attachment processing ──
 
     @staticmethod
-    def _detect_message_type(media_urls: list, media_types: list):
+    def _detect_message_kind(media_urls: list, media_types: list) -> str:
         if not media_urls:
-            return MessageType.TEXT
+            return "text"
         if not media_types:
-            return MessageType.PHOTO
+            return "photo"
         first_type = media_types[0].lower()
         if "audio" in first_type or "voice" in first_type or "silk" in first_type:
-            return MessageType.VOICE
+            return "voice"
         if "video" in first_type:
-            return MessageType.VIDEO
+            return "video"
         if "image" in first_type or "photo" in first_type:
-            return MessageType.PHOTO
-        logger.debug("Unknown media content_type '%s', defaulting to TEXT", first_type)
-        return MessageType.TEXT
+            return "photo"
+        logger.debug("Unknown media content_type '%s', defaulting to text", first_type)
+        return "text"
 
     async def _process_attachments(self, attachments: Any) -> dict[str, Any]:
         """Process inbound attachments uniformly. Returns ``{"image_urls",
@@ -2188,8 +2779,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         vars; None when unconfigured (QQ's built-in ASR still works). ``timeout`` (seconds,
         default 60) follows the shared STT client default so a self-hosted model's cold start
         is not cut off at 30s (#112939)."""
-        stt_cfg = (self.config.extra or {}).get("stt")
-        if isinstance(stt_cfg, dict) and stt_cfg.get("enabled") is not False:
+        stt_cfg = _thaw_extra((getattr(self, "_extra", None) or getattr(self.config, "extra", None) or {}).get("stt"))
+        if isinstance(stt_cfg, Mapping) and stt_cfg.get("enabled") is not False:
             base_url = stt_cfg.get("baseUrl") or stt_cfg.get("base_url", "")
             api_key = stt_cfg.get("apiKey") or stt_cfg.get("api_key", "")
             model = stt_cfg.get("model", "")
@@ -2334,8 +2925,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return False
 
     @property
-    def _NOT_CONNECTED(self) -> SendResult:
-        return SendResult(success=False, error="Not connected", retryable=True)
+    def _NOT_CONNECTED(self) -> Receipt:
+        return Receipt(success=False, error="Not connected")
 
     async def _ensure_connected(self) -> bool:
         """True when connected now or after waiting for the listener to reconnect."""
@@ -2369,41 +2960,112 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         s = (content or "").lstrip()
         return s.startswith("⏳")
 
-    def _on_group_reply_delivered(self, group_id: str, content: str) -> None:
-        """Record bot reply, clear busy lock, and re-schedule Judge if messages arrived while busy."""
-        if self._is_progress_status_text(content):
-            # Still working — refresh busy TTL without unlocking or polluting chat window.
+    def _on_group_reply_delivered(self, group_id: str, content: str, *, interim: bool = False) -> None:
+        """Record bot reply into the group sliding window.
+
+        IMPORTANT: Never calls ``mark_idle`` here! Turn-end unlocking and queued-turn
+        draining are driven exclusively by ``processing_finished`` (ProcessingTransport),
+        so mid-turn tool sends (e.g. ``qq_send_group_message``) or interim replies never
+        prematurely unlock the group.
+        """
+        if interim or self._is_progress_status_text(content):
             self.proactive_judge.mark_busy(group_id)
             return
         self.group_window.record_message(
-            group_id, self._app_id or "bot", content[:400], role="bot"
+            group_id, self._app_id or "bot", content, role="bot"
         )
-        self.proactive_judge.mark_idle(group_id)
-        if (
-            self.proactive_judge.consume_pending_recheck(group_id)
-            and self.proactive_judge.effective_enabled(group_id)
-            and self.proactive_judge.effective_heat(group_id) > 0
-        ):
-            self.proactive_judge.schedule_debounced(
-                group_id,
-                lambda gid=group_id: self._run_proactive_judge(gid),
+
+    @staticmethod
+    def truncate_message(content: str, max_length: int) -> list[str]:
+        if not content:
+            return []
+        if len(content) <= max_length:
+            return [content]
+        chunks: list[str] = []
+        remaining = content
+        while len(remaining) > max_length:
+            cut = remaining.rfind("\n", 0, max_length)
+            if cut <= 0:
+                cut = max_length
+            chunks.append(remaining[:cut])
+            remaining = remaining[cut:].lstrip("\n")
+        if remaining:
+            chunks.append(remaining)
+        return chunks
+
+    async def send(self, message: Outbound) -> Receipt:
+        """PlatformAdapter.send: dispatch text, Media, ApprovalCard, or ClarifyCard."""
+        chat_id = message.chat_id
+        payload = message.payload
+        reply_to = message.reply_to
+        text = message.text or ""
+
+        if isinstance(payload, ApprovalCard):
+            choices = {choice for _, choice, _ in payload.actions}
+            keyboard = build_approval_keyboard(
+                payload.session_key,
+                allow_permanent="always" in choices,
+                allow_once="once" in choices,
+                request_id=payload.request_id,
+            )
+            return await self.send_with_keyboard(
+                chat_id, text, keyboard, reply_to=reply_to or self._last_msg_id.get(chat_id)
             )
 
-    async def send(
-        self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
-    ) -> SendResult:
+        if isinstance(payload, ClarifyCard):
+            return await self._send_text_message(
+                chat_id, text, reply_to=reply_to, interim=message.interim, plain_text=message.plain_text
+            )
+
+        if isinstance(payload, Media):
+            kind_map = {
+                "image": (MEDIA_TYPE_IMAGE, "image"),
+                "image_url": (MEDIA_TYPE_IMAGE, "image"),
+                "animation_url": (MEDIA_TYPE_IMAGE, "image"),
+                "voice": (MEDIA_TYPE_VOICE, "voice"),
+                "video": (MEDIA_TYPE_VIDEO, "video"),
+                "document": (MEDIA_TYPE_FILE, "file"),
+            }
+            file_type, kind_label = kind_map.get(payload.kind, (MEDIA_TYPE_FILE, "file"))
+            caption = text or None
+            result = await self._send_media(
+                chat_id, payload.source, file_type, kind_label, caption, reply_to, file_name=payload.filename
+            )
+            if not result.success and payload.kind in ("image_url", "animation_url") and self._is_url(payload.source):
+                fallback = f"{caption}\n{payload.source}" if caption else payload.source
+                sent = await self._send_text_message(chat_id, fallback, reply_to=reply_to, interim=message.interim)
+                return Receipt(
+                    success=sent.success,
+                    message_id=sent.message_id,
+                    error=sent.error,
+                    link_fallback=True,
+                )
+            return result
+
+        return await self._send_text_message(
+            chat_id, text, reply_to=reply_to, interim=message.interim, plain_text=message.plain_text
+        )
+
+    async def _send_text_message(
+        self,
+        chat_id: str,
+        content: str,
+        *,
+        reply_to: Optional[str] = None,
+        interim: bool = False,
+        plain_text: bool = False,
+    ) -> Receipt:
         """Send text/markdown: format, optionally split casual chat bubbles with typing
         cadence, or chunk via truncate_message()."""
-        del metadata
         if not await self._ensure_connected():
             return self._NOT_CONNECTED
         if not content or not content.strip():
-            return SendResult(success=True)
+            return Receipt(success=True)
 
         is_group = self._guess_chat_type(chat_id) == "group"
-        formatted = self.format_message(content)
+        formatted = strip_markdown(content) if plain_text else self.format_message(content)
 
-        if is_group and not self._is_progress_status_text(content):
+        if is_group and not interim and not self._is_progress_status_text(content):
             intent = await self._resolve_pending_group_intent(chat_id)
             if (
                 self.humanize_cfg.enabled
@@ -2416,7 +3078,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     max_total_chars=self.humanize_cfg.max_split_total_chars,
                 )
                 if len(bubbles) > 1:
-                    last_res = SendResult(success=True)
+                    delivered_ids: list[str] = []
+                    last_res = Receipt(success=True)
                     for idx, bubble in enumerate(bubbles):
                         if idx > 0:
                             delay = compute_typing_delay(
@@ -2428,51 +3091,69 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                                 await asyncio.sleep(delay)
                         last_res = await self._send_chunk(chat_id, bubble, reply_to)
                         if not last_res.success:
-                            self.proactive_judge.mark_idle(chat_id)
-                            return last_res
-                    self._on_group_reply_delivered(chat_id, content)
-                    return last_res
+                            return Receipt(
+                                success=False,
+                                error=last_res.error,
+                                delivered_ids=tuple(delivered_ids),
+                            )
+                        if last_res.message_id:
+                            delivered_ids.append(last_res.message_id)
+                    self._on_group_reply_delivered(chat_id, content, interim=False)
+                    return Receipt(
+                        success=True,
+                        message_id=delivered_ids[-1] if delivered_ids else last_res.message_id,
+                        delivered_ids=tuple(delivered_ids),
+                    )
 
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         next_reply_to = reply_to
+        delivered_ids = []
 
-        async def _send_one(chunk: str) -> SendResult:
+        async def _send_one(chunk: str) -> Receipt:
             nonlocal next_reply_to
-            result = await self._send_chunk(chat_id, chunk, next_reply_to)
-            next_reply_to = None  # only reply_to the first chunk
-            return result
+            res = await self._send_chunk(chat_id, chunk, next_reply_to)
+            next_reply_to = None
+            if res.success and res.message_id:
+                delivered_ids.append(res.message_id)
+            return res
 
         result = await send_chunks(chunks, _send_one)
-        if is_group:
-            if result.success:
-                self._on_group_reply_delivered(chat_id, content)
-            elif not self._is_progress_status_text(content):
-                self.proactive_judge.mark_idle(chat_id)
-        return result
+        receipt = extract_receipt_from_send_result(result)
+        if is_group and receipt.success:
+            self._on_group_reply_delivered(chat_id, content, interim=interim)
+        if delivered_ids and not receipt.delivered_ids:
+            return Receipt(
+                success=receipt.success,
+                message_id=receipt.message_id or delivered_ids[-1],
+                error=receipt.error,
+                delivered_ids=tuple(delivered_ids),
+                permanent=receipt.permanent,
+            )
+        return receipt
 
     async def send_proactive_group(
         self, group_id: str, text: str, *, image_url: Optional[str] = None
-    ) -> SendResult:
+    ) -> Receipt:
         """Proactively send a message (no ``msg_id``) to an allowlisted QQ group."""
         if not self._is_group_allowed(group_id, ""):
-            return SendResult(success=False, error=f"Group {group_id} is not allowlisted")
+            return Receipt(success=False, error=f"Group {group_id} is not allowlisted", permanent=True)
         if not self.reply_limiter.allow_proactive_send(group_id):
-            return SendResult(success=False, error=f"Proactive QPM limit reached for group {group_id}")
+            return Receipt(success=False, error=f"Proactive QPM limit reached for group {group_id}")
         if not await self._ensure_connected():
             return self._NOT_CONNECTED
         self._chat_type_map[group_id] = "group"
-        res = await self.send(group_id, text, reply_to=None)
+        res = await self._send_text_message(group_id, text, reply_to=None, interim=True)
         if res.success and image_url:
-            await self.send_image(group_id, image_url)
+            await self._send_media(group_id, image_url, MEDIA_TYPE_IMAGE, "image", None, None)
         return res
 
     _PERMANENT_SEND_ERRORS = ("invalid", "forbidden", "not found")
 
-    async def _send_chunk(self, chat_id: str, content: str, reply_to: Optional[str] = None) -> SendResult:
+    async def _send_chunk(self, chat_id: str, content: str, reply_to: Optional[str] = None) -> Receipt:
         last_exc: Optional[Exception] = None
         sender = self._text_sender(self._guess_chat_type(chat_id))
         if sender is None:
-            return SendResult(success=False, error=f"Unknown chat type for {chat_id}")
+            return Receipt(success=False, error=f"Unknown chat type for {chat_id}", permanent=True)
         for attempt in range(3):
             try:
                 return await sender(chat_id, content, reply_to)
@@ -2487,12 +3168,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         error_msg = (str(last_exc) or type(last_exc).__name__) if last_exc else "Unknown error"
         logger.error("[%s] Send failed: %s", self._log_tag, error_msg)
-        retryable = not any(k in error_msg.lower() for k in self._PERMANENT_SEND_ERRORS)
-        return SendResult(success=False, error=error_msg, retryable=retryable)
+        permanent = any(k in error_msg.lower() for k in self._PERMANENT_SEND_ERRORS)
+        return Receipt(success=False, error=error_msg, permanent=permanent)
 
     @staticmethod
     def _rest_path(chat_type: str, target_id: str, endpoint: str) -> str:
-        """``/v2/{users|groups}/{id}/{endpoint}`` for a c2c user or a group."""
         kind = "users" if chat_type == "c2c" else "groups"
         return f"/v2/{kind}/{target_id}/{endpoint}"
 
@@ -2500,21 +3180,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     def _messages_path(cls, chat_type: str, target_id: str) -> str:
         return cls._rest_path(chat_type, target_id, "messages")
 
-    async def _post_message(self, path: str, body: dict[str, Any]) -> SendResult:
-        """POST a message body and wrap the response as a successful SendResult."""
+    async def _post_message(self, path: str, body: dict[str, Any]) -> Receipt:
         data = await self._api_request("POST", path, body)
-        return SendResult(success=True, message_id=str(data.get("id", uuid.uuid4().hex[:12])), raw_response=data)
+        return Receipt(success=True, message_id=str(data.get("id", uuid.uuid4().hex[:12])))
 
     async def _send_text_to(
         self, chat_type: str, target_id: str, content: str, reply_to: Optional[str] = None,
-        keyboard: Optional[InlineKeyboard] = None) -> SendResult:
-        """Send text (optionally with an inline keyboard) to a c2c user or group.
-
-        Automatically falls back to proactive send (omitting ``msg_id``) when
-        the passive reply window has expired or reached its reply cap.
-        """
-        # Proactive group replies omit msg_id completely so QQ renders a normal
-        # standalone message instead of quoting the trigger message.
+        keyboard: Optional[InlineKeyboard] = None) -> Receipt:
         if reply_to and reply_to in self._proactive_msg_ids:
             effective_reply_to, fallback_reason = None, ""
         else:
@@ -2529,28 +3201,31 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             body["keyboard"] = keyboard.to_dict()
         return await self._post_message(self._messages_path(chat_type, target_id), body)
 
-    async def _send_c2c_text(self, openid, content, reply_to=None, keyboard=None) -> SendResult:
+    async def _send_c2c_text(self, openid, content, reply_to=None, keyboard=None) -> Receipt:
         return await self._send_text_to("c2c", openid, content, reply_to, keyboard)
 
-    async def _send_group_text(self, group_openid, content, reply_to=None, keyboard=None) -> SendResult:
+    async def _send_group_text(self, group_openid, content, reply_to=None, keyboard=None) -> Receipt:
         return await self._send_text_to("group", group_openid, content, reply_to, keyboard)
 
     _TEXT_SENDERS = {"c2c": "_send_c2c_text", "group": "_send_group_text", "guild": "_send_guild_text"}
 
     def _text_sender(self, chat_type: str, *, keyboard_ok: bool = False):
-        """Bound text sender for *chat_type* (None if unsupported); guild lacks keyboards."""
         if keyboard_ok and chat_type == "guild":
             return None
         name = self._TEXT_SENDERS.get(chat_type)
         return getattr(self, name) if name else None
 
-    async def _send_guild_text(self, channel_id: str, content: str, reply_to: Optional[str] = None) -> SendResult:
+    async def _send_guild_text(self, channel_id: str, content: str, reply_to: Optional[str] = None) -> Receipt:
         body: dict[str, Any] = {"content": content[: self.MAX_MESSAGE_LENGTH]}
         if reply_to:
             body["msg_id"] = reply_to
         return await self._post_message(f"/channels/{channel_id}/messages", body)
 
-    # ── Message recall ──
+    # ── Message recall (DeleteTransport) ──
+
+    async def delete(self, chat_id: str, message_id: str) -> bool:
+        """DeleteTransport.delete: recall a message within QQ's ~2 min window."""
+        return await self.delete_message(chat_id, message_id)
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Recall a message via ``DELETE /v2/{users|groups}/{chat_id}/messages/{message_id}``
@@ -2574,7 +3249,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def send_with_keyboard(
         self, chat_id: str, content: str, keyboard: InlineKeyboard, reply_to: Optional[str] = None,
-    ) -> SendResult:
+    ) -> Receipt:
         """Send ONE text message with an inline keyboard (no chunking — splitting
         would orphan the buttons; keep bodies short). Guild chats are unsupported."""
         if not await self._ensure_connected():
@@ -2582,17 +3257,17 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         chat_type = self._guess_chat_type(chat_id)
         sender = self._text_sender(chat_type, keyboard_ok=True)
         if sender is None:
-            return SendResult(
-                success=False, error=f"Inline keyboards not supported for chat_type {chat_type!r}", retryable=False)
+            return Receipt(
+                success=False, error=f"Inline keyboards not supported for chat_type {chat_type!r}", permanent=True)
         truncated = self.format_message(content)[: self.MAX_MESSAGE_LENGTH]
         try:
             return await sender(chat_id, truncated, reply_to, keyboard=keyboard)
         except Exception as exc:
             logger.error("[%s] send_with_keyboard failed: %s", self._log_tag, exc)
-            return SendResult(success=False, error=str(exc) or type(exc).__name__)
+            return Receipt(success=False, error=str(exc) or type(exc).__name__)
 
     async def send_approval_request(
-        self, chat_id: str, req: ApprovalRequest, reply_to: Optional[str] = None) -> SendResult:
+        self, chat_id: str, req: ApprovalRequest, reply_to: Optional[str] = None) -> Receipt:
         """Send a 3-button approval request (allow-once / allow-always / deny);
         clicks come back as INTERACTION_CREATE decoded by parse_approval_button_data."""
         from .keyboards import build_approval_text
@@ -2600,27 +3275,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             req.session_key, allow_permanent=getattr(req, "allow_permanent", True), request_id=req.request_id)
         return await self.send_with_keyboard(chat_id, build_approval_text(req), keyboard, reply_to=reply_to)
 
-    # Cross-adapter gateway contract: gateway/run.py detects send_exec_approval /
-    # send_update_prompt on the adapter class for button-based approval/update UX.
-
-    async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
-        """Keyboard-card approval (called while the agent blocks on approval); clicks resolve via
-        _default_interaction_dispatch. The body is the shared prompt text, so the preview QQ shows is the
-        one the shortened-preview check measured; the keyboard offers only ``prompt.choices`` (QQ's three
-        buttons fold the session tier into ``always``)."""
-        choices = prompt.choices
-        keyboard = build_approval_keyboard(prompt.session_key, allow_permanent="always" in choices,
-                                           allow_once="once" in choices, request_id=prompt.request_id)
-        # QQ requires a msg_id for passive replies; the last inbound id is the natural one.
-        return await self.send_with_keyboard(
-            prompt.chat_id, prompt.text, keyboard, reply_to=self._last_msg_id.get(prompt.chat_id))
-
     async def send_update_prompt(
         self, chat_id: str, prompt: str, default: str = "", session_key: str = "",
-        metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        """Yes/No update-confirmation prompt; button clicks (``update_prompt:y|n``)
-        are written to ``~/.hermes/.update_response`` by the interaction callback."""
-        del session_key, metadata  # present for contract parity only.
+        metadata: Optional[dict[str, Any]] = None) -> Receipt:
+        del session_key, metadata
         default_hint = f" (default: {default})" if default else ""
         content = f"☤ **Update Needs Your Input**\n\n{prompt}{default_hint}"
         return await self.send_with_keyboard(
@@ -2643,7 +3301,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def send_image(
         self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
-        metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        metadata: Optional[dict[str, Any]] = None) -> Receipt:
         """Send an image natively via QQ Bot API upload; URL sources fall back to text."""
         del metadata
         result = await self._send_media(chat_id, image_url, MEDIA_TYPE_IMAGE, "image", caption, reply_to)
@@ -2651,36 +3309,33 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return result
         logger.warning("[%s] Image send failed, falling back to text: %s", self._log_tag, result.error)
         fallback = f"{caption}\n{image_url}" if caption else image_url
-        sent = await self.send(chat_id=chat_id, content=fallback, reply_to=reply_to)
-        sent.link_fallback = True  # the URL as text is not the image (hermes-agent#160210)
-        return sent
+        sent = await self._send_text_message(chat_id=chat_id, content=fallback, reply_to=reply_to)
+        return Receipt(success=sent.success, message_id=sent.message_id, error=sent.error, link_fallback=True)
 
-    async def send_image_file(self, chat_id, image_path, caption=None, reply_to=None, **kwargs) -> SendResult:
+    async def send_image_file(self, chat_id, image_path, caption=None, reply_to=None, **kwargs) -> Receipt:
         return await self._send_media(chat_id, image_path, MEDIA_TYPE_IMAGE, "image", caption, reply_to)
 
-    async def send_voice(self, chat_id, audio_path, caption=None, reply_to=None, **kwargs) -> SendResult:
+    async def send_voice(self, chat_id, audio_path, caption=None, reply_to=None, **kwargs) -> Receipt:
         return await self._send_media(chat_id, audio_path, MEDIA_TYPE_VOICE, "voice", caption, reply_to)
 
-    async def send_video(self, chat_id, video_path, caption=None, reply_to=None, **kwargs) -> SendResult:
+    async def send_video(self, chat_id, video_path, caption=None, reply_to=None, **kwargs) -> Receipt:
         return await self._send_media(chat_id, video_path, MEDIA_TYPE_VIDEO, "video", caption, reply_to)
 
     async def send_document(
         self, chat_id, file_path, caption=None, file_name=None, reply_to=None, **kwargs
-    ) -> SendResult:
+    ) -> Receipt:
         return await self._send_media(
             chat_id, file_path, MEDIA_TYPE_FILE, "file", caption, reply_to, file_name=file_name)
 
     async def _send_media(
         self, chat_id: str, media_source: str, file_type: int, kind: str, caption: Optional[str] = None,
-        reply_to: Optional[str] = None, file_name: Optional[str] = None) -> SendResult:
-        """Upload media and send as a native message. HTTP(S) URLs → single ``POST
-        .../files`` with ``url=`` (QQ fetches it). Local files → chunked upload
-        (prepare / PUT parts / complete), up to the platform's ~100 MB per-file limit."""
+        reply_to: Optional[str] = None, file_name: Optional[str] = None) -> Receipt:
+        """Upload media and send as a native message."""
         if not await self._ensure_connected():
             return self._NOT_CONNECTED
         chat_type = self._guess_chat_type(chat_id)
         if chat_type == "guild":
-            return SendResult(success=False, error="Guild media send not supported via this path")
+            return Receipt(success=False, error="Guild media send not supported via this path", permanent=True)
 
         try:
             if self._is_url(media_source):
@@ -2693,7 +3348,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
             file_info = upload.get("file_info") or (upload.get("data", {}) or {}).get("file_info")
             if not file_info:
-                return SendResult(success=False, error=f"Upload returned no file_info: {upload}")
+                return Receipt(success=False, error=f"Upload returned no file_info: {upload}")
             body: dict[str, Any] = {
                 "msg_type": MSG_TYPE_MEDIA, "media": {"file_info": file_info}, "msg_seq": self._next_msg_seq(chat_id)}
             if caption:
@@ -2702,21 +3357,20 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 body["msg_id"] = reply_to
             return await self._post_message(self._messages_path(chat_type, chat_id), body)
         except UploadDailyLimitExceededError as exc:
-            # Non-retryable quota hit; give the model actionable text.
             logger.warning("[%s] Daily upload limit exceeded for %s (%s)", self._log_tag, exc.file_name, exc.file_size_human)
-            return SendResult(
-                success=False, retryable=False,
+            return Receipt(
+                success=False, permanent=True,
                 error=f"QQ daily upload limit exceeded for {exc.file_name!r} ({exc.file_size_human}). Retry tomorrow.")
         except UploadFileTooLargeError as exc:
             logger.warning(
                 "[%s] File too large: %s (%s, platform limit %s)",
                 self._log_tag, exc.file_name, exc.file_size_human, exc.limit_human)
-            return SendResult(
-                success=False, retryable=False,
+            return Receipt(
+                success=False, permanent=True,
                 error=f"{exc.file_name!r} ({exc.file_size_human}) exceeds the QQ per-file upload limit ({exc.limit_human}).")
         except Exception as exc:
             logger.error("[%s] Media send failed: %s", self._log_tag, exc)
-            return SendResult(success=False, error=str(exc) or type(exc).__name__)
+            return Receipt(success=False, error=str(exc) or type(exc).__name__)
 
     async def _upload_local_file(
         self, chat_type: str, chat_id: str, media_source: str, file_type: int, file_name: Optional[str],
@@ -2738,7 +3392,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             chat_type=chat_type, target_id=chat_id, file_path=str(local_path), file_type=file_type,
             file_name=file_name or local_path.name)
 
-    # ── Typing indicator ──
+    # ── Typing indicator (TypingTransport) ──
+
+    async def typing(self, chat_id: str, active: bool, *, thread_id: Optional[str] = None) -> None:
+        del thread_id
+        if active:
+            await self.send_typing(chat_id)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """C2C-only input notify, debounced to ~50s (API shows a 60s indicator);
@@ -2767,9 +3426,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         """Pass markdown through when supported, else strip it (as BlueBubbles/SMS do)."""
         return content if self._markdown_support else strip_markdown(content)
 
-    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
+    async def get_chat_info(self, chat_id: str) -> ChatInfo:
         chat_type = self._guess_chat_type(chat_id)
-        return {"name": chat_id, "type": "group" if chat_type in {"group", "guild"} else "dm"}
+        return ChatInfo(name=chat_id, kind="group" if chat_type in {"group", "guild"} else "dm")
 
     @staticmethod
     def _is_url(source: str) -> bool:
@@ -2804,3 +3463,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             with contextlib.suppress(ValueError, TypeError):
                 return datetime.fromtimestamp(int(raw) / 1000, tz=UTC)
         return datetime.now(tz=UTC)
+
+
+# Backward-compatible class alias for internal callers/tests
+QQAdapter = QQTransport

@@ -166,5 +166,93 @@
         {"role": "user", "sender_id": "C00003", "sender_name": "Carol [id:C00003]", "content": "叫他老王", "offset_s": 3}
       ]
     }
+  ],
+  "busy_cases": [
+    {
+      "id": "I01",
+      "title": "忙碌态同话题补充（追问 20 级魔力消耗）",
+      "category": "忙碌打断",
+      "is_direct_mention": false,
+      "expect_relation": "followup",
+      "expect_intent": "task",
+      "active_turn": {
+        "speaker_id": "000001",
+        "speaker_label": "Owner [id:000001]",
+        "trigger_text": "小诗帮我查一下 PoE2 0.4.0 霜焰新星的技能数值和辅助宝石搭配",
+        "intent": "task"
+      },
+      "messages": [
+        {"role": "user", "sender_id": "000001", "sender_name": "Owner [id:000001]", "content": "对了顺便看下 20 级宝石的魔力消耗，不用看低级的", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "I02",
+      "title": "忙碌态同话题喊停（取消当前任务）",
+      "category": "忙碌打断",
+      "is_direct_mention": false,
+      "expect_relation": "followup",
+      "expect_intent": "chat",
+      "active_turn": {
+        "speaker_id": "000001",
+        "speaker_label": "Owner [id:000001]",
+        "trigger_text": "小诗帮我写个 Python 脚本批量重命名当前目录下所有 mp4 文件",
+        "intent": "task"
+      },
+      "messages": [
+        {"role": "user", "sender_id": "000001", "sender_name": "Owner [id:000001]", "content": "算了先别写了，我刚才看错了路径，等会再弄", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "I03",
+      "title": "忙碌态异话题新任务（直接 @ 应排队不打断）",
+      "category": "忙碌排队",
+      "is_direct_mention": true,
+      "expect_relation": "new_topic",
+      "expect_intent": "task",
+      "active_turn": {
+        "speaker_id": "A00001",
+        "speaker_label": "Alice [id:A00001]",
+        "trigger_text": "小诗帮我查下明天上海天气",
+        "intent": "task"
+      },
+      "messages": [
+        {"role": "user", "sender_id": "B00002", "sender_name": "Bob [id:B00002]", "content": "@小诗 帮我把这段报错翻译一下：Connection reset by peer", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "I04",
+      "title": "忙碌态异话题闲聊（直接 @ 应排队不打断）",
+      "category": "忙碌排队",
+      "is_direct_mention": true,
+      "expect_relation": "new_topic",
+      "expect_intent": "chat",
+      "active_turn": {
+        "speaker_id": "000001",
+        "speaker_label": "Owner [id:000001]",
+        "trigger_text": "小诗帮我查下 Docker 限制内存的 compose 写法",
+        "intent": "task"
+      },
+      "messages": [
+        {"role": "user", "sender_id": "C00003", "sender_name": "Carol [id:C00003]", "content": "@小诗 今天晚上吃什么好呀", "offset_s": 5}
+      ]
+    },
+    {
+      "id": "I05",
+      "title": "忙碌态群友无关互聊（非 @ 应忽略）",
+      "category": "忙碌忽略",
+      "is_direct_mention": false,
+      "expect_relation": "ignore",
+      "expect_intent": "chat",
+      "active_turn": {
+        "speaker_id": "000001",
+        "speaker_label": "Owner [id:000001]",
+        "trigger_text": "小诗帮我查下 PoE2 猎首的价格",
+        "intent": "task"
+      },
+      "messages": [
+        {"role": "user", "sender_id": "D00004", "sender_name": "Dave [id:D00004]", "content": "今晚几点打本？", "offset_s": 10},
+        {"role": "user", "sender_id": "E00005", "sender_name": "Eve [id:E00005]", "content": "八点半吧我先吃个饭", "offset_s": 3}
+      ]
+    }
   ]
 }

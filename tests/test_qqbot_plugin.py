@@ -1,5 +1,9 @@
-"""QQ Bot is a bundled platform plugin: env seeding and cron delivery, no live gateway."""
+"""QQ Bot hermes_sdk plugin tests: credentials, standalone send, and privacy log hygiene."""
 
+import logging
+from unittest.mock import AsyncMock
+
+import httpx
 import pytest
 
 
@@ -13,110 +17,37 @@ def _clear_qq(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
-def test_register_shape(monkeypatch):
-    """The plugin registers the same identity/env/routing the core table carried."""
-    import importlib
-
-    from gateway.platform_registry import PlatformEntry
-    from qqbot_plugin import register
-
-    # ``qqbot_plugin.register`` the attribute is the entry function; the module is in sys.modules.
-    monkeypatch.setattr(importlib.import_module("qqbot_plugin.register"), "core_ships_qqbot", lambda: False)
-    from qqbot_plugin.adapter import QQAdapter, check_qq_requirements
-    from qqbot_plugin.register import setup_qqbot, standalone_send
-
-    captured = {}
-
-    class _Ctx:
-        def register_platform(self, **kwargs):
-            captured.update(kwargs)
-
-    register(_Ctx())
-    entry = PlatformEntry(**captured)
-    assert entry.name == "qqbot" and entry.label == "QQ Bot" and entry.emoji == "🐧"
-    assert entry.adapter_factory is QQAdapter and entry.check_fn is check_qq_requirements
-    assert entry.required_env == ["QQ_APP_ID", "QQ_CLIENT_SECRET"]
-    assert entry.allowed_users_env == "QQ_ALLOWED_USERS" and entry.allow_all_env == "QQ_ALLOW_ALL_USERS"
-    assert entry.cron_deliver_env_var == "QQBOT_HOME_CHANNEL"
-    assert entry.setup_fn is setup_qqbot and entry.standalone_sender_fn is standalone_send
-    # send_message never chunked QQ text before the move; the REST sender truncates itself.
-    assert entry.max_message_length == 0
-
-
-def test_is_connected_needs_both_credentials(monkeypatch):
+def test_configured_needs_both_credentials(monkeypatch):
     _clear_qq(monkeypatch)
-    import hermes_cli.gateway as gateway_mod
-    monkeypatch.setattr(gateway_mod, "get_env_value", lambda name: None)
-    from gateway.config import PlatformConfig
-    from qqbot_plugin.register import is_connected
+    import qqbot_plugin
+    from qqbot_plugin.adapter import PlatformSettings
 
-    assert is_connected(PlatformConfig(enabled=True, extra={"app_id": "a"})) is False
-    assert is_connected(PlatformConfig(enabled=True, extra={"app_id": "a", "client_secret": "s"})) is True
-    env = {"QQ_APP_ID": "a", "QQ_CLIENT_SECRET": "s"}
-    monkeypatch.setattr(gateway_mod, "get_env_value", env.get)
-    assert is_connected(PlatformConfig(enabled=True)) is True
-
-
-def test_qqbot_platform_hint_comes_from_its_platform_entry():
-    from agent.system_prompt import _default_platform_hint
-    from gateway.platform_registry import platform_registry
-    from hermes_cli.plugins import discover_plugins
-
-    discover_plugins()
-    hint = platform_registry.get("qqbot").platform_hint
-    assert "MEDIA:" in hint
-    assert _default_platform_hint("qqbot") == hint
-
-
-@pytest.mark.plugin_registry
-def test_qqbot_is_a_deliver_target_once_registered():
-    """Webhook and cron accept qqbot as a delivery target through the plugin's registry entry (core no
-    longer lists it in its builtin tables)."""
-    from cron.scheduler_delivery import _is_known_delivery_platform, _resolve_home_env_var
-    from gateway.webhook_targets import is_dispatchable_target, is_known_platform
-
-    assert is_known_platform("qqbot") is True and is_dispatchable_target("qqbot") is True
-    assert _is_known_delivery_platform("qqbot") is True
-    assert _resolve_home_env_var("qqbot") == "QQBOT_HOME_CHANNEL"
-
-
-def test_qq_prefixed_home_env_still_resolves_for_cron(monkeypatch):
-    monkeypatch.delenv("QQBOT_HOME_CHANNEL", raising=False)
-    monkeypatch.setenv("QQ_HOME_CHANNEL", "renamed-chat")
-    from cron.scheduler_delivery import _home_env_lookup
-
-    assert _home_env_lookup("QQBOT_HOME_CHANNEL") == "renamed-chat"
-
-
-def test_cron_deliver_qqbot_without_a_live_gateway():
-    from hermes_cli.plugins import discover_plugins
-    discover_plugins()
-    from cron.scheduler_delivery import _is_known_delivery_platform, _resolve_home_env_var
-
-    assert _is_known_delivery_platform("qqbot") is True
-    assert _resolve_home_env_var("qqbot") == "QQBOT_HOME_CHANNEL"
+    assert qqbot_plugin._qq_configured(None, PlatformSettings(enabled=True, extra={"app_id": "a"})) is False
+    assert qqbot_plugin._qq_configured(None, PlatformSettings(enabled=True, extra={"app_id": "a", "client_secret": "s"})) is True
+    monkeypatch.setenv("QQ_APP_ID", "a")
+    monkeypatch.setenv("QQ_CLIENT_SECRET", "s")
+    assert qqbot_plugin._qq_configured(None, PlatformSettings(enabled=True, extra={})) is True
 
 
 @pytest.mark.asyncio
 async def test_standalone_sender_reports_missing_credentials(monkeypatch):
     _clear_qq(monkeypatch)
-    from gateway.config import PlatformConfig
-    from qqbot_plugin.register import standalone_send
+    pytest.importorskip("gateway")
+    import qqbot_plugin
+    from qqbot_plugin.adapter import Outbound, PlatformSettings
 
-    result = await standalone_send(PlatformConfig(enabled=True, extra={}), "chat-1", "hi")
-    assert "QQ_APP_ID" in result["error"]
+    receipt = await qqbot_plugin._qq_standalone_send(
+        None, Outbound(chat_id="chat-1", text="hi"), PlatformSettings(enabled=True, extra={})
+    )
+    assert receipt.success is False
+    assert "QQ_APP_ID" in (receipt.error or "")
 
 
 @pytest.mark.asyncio
 async def test_qq_c2c_attachment_metadata_stays_out_of_info(caplog, monkeypatch):
-    """A QQ DM's attachment URL/filename may contain private user data (#46006)."""
-    import logging
-    from unittest.mock import AsyncMock
+    from qqbot_plugin.adapter import PlatformSettings, QQTransport
 
-    from gateway.config import PlatformConfig
-    from qqbot_plugin.adapter import QQAdapter
-
-    adapter = QQAdapter(PlatformConfig(enabled=True, extra={}))
+    adapter = QQTransport(PlatformSettings(enabled=True, extra={}))
     ingest = AsyncMock()
     monkeypatch.setattr(adapter, "_ingest", ingest)
     attachment = {
@@ -138,23 +69,13 @@ async def test_qq_c2c_attachment_metadata_stays_out_of_info(caplog, monkeypatch)
         attachment["filename"] not in line and "private-sentinel" not in line
         for line in messages
     ), messages
-    assert any(
-        attachment["filename"] in r.getMessage()
-        for r in caplog.records
-        if r.name == "qqbot_plugin.adapter" and r.levelno == logging.DEBUG
-    )
 
 
 @pytest.mark.asyncio
 async def test_qq_voice_stt_failure_keeps_the_attachment_url_out_of_info(caplog, monkeypatch):
-    """The STT-failure warning must not carry the inbound voice URL (#46006)."""
-    import logging
-    from unittest.mock import AsyncMock
+    from qqbot_plugin.adapter import PlatformSettings, QQTransport
 
-    from gateway.config import PlatformConfig
-    from qqbot_plugin.adapter import QQAdapter
-
-    adapter = QQAdapter(PlatformConfig(enabled=True, extra={}))
+    adapter = QQTransport(PlatformSettings(enabled=True, extra={}))
     monkeypatch.setattr(adapter, "_stt_voice_attachment", AsyncMock(return_value=None))
     url = "https://files.example.test/v?sig=private-sentinel"
     caplog.set_level(logging.DEBUG, logger="qqbot_plugin.adapter")
@@ -170,17 +91,13 @@ async def test_qq_voice_stt_failure_keeps_the_attachment_url_out_of_info(caplog,
 
 @pytest.mark.asyncio
 async def test_qq_voice_download_http_error_keeps_the_url_out_of_warning(caplog, monkeypatch):
-    """httpx's HTTPStatusError text carries the signed download URL (#46006)."""
-    import logging
+    pytest.importorskip("tools.url_safety")
+    from qqbot_plugin.adapter import PlatformSettings, QQTransport
 
-    import httpx
-
-    from gateway.config import PlatformConfig
-    from qqbot_plugin.adapter import QQAdapter
-
-    adapter = QQAdapter(PlatformConfig(enabled=True, extra={}))
+    adapter = QQTransport(PlatformSettings(enabled=True, extra={}))
     adapter._http_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda request: httpx.Response(403, request=request)))
+        transport=httpx.MockTransport(lambda request: httpx.Response(403, request=request))
+    )
     monkeypatch.setattr("tools.url_safety.is_safe_url", lambda _url: True)
     caplog.set_level(logging.DEBUG, logger="qqbot_plugin.adapter")
     assert await adapter._stt_voice_attachment("https://files.example.test/v?sig=private-sentinel", "voice", "a.silk") is None
@@ -189,4 +106,4 @@ async def test_qq_voice_download_http_error_keeps_the_url_out_of_warning(caplog,
         if r.name == "qqbot_plugin.adapter" and r.levelno >= logging.INFO
     ]
     assert any("status=403" in line for line in info), info
-    assert all("private-sentinel" not in line for line in info), info
+    assert all("private-sentinel" not in line and "files.example.test" not in line for line in info), info
