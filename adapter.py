@@ -1739,7 +1739,7 @@ class QQTransport:
         ack_text = str(getattr(self.proactive_judge.config, "queue_ack_text", "") or "").strip()
         if ack_text:
             try:
-                await self._send_group_text(group_openid, ack_text, reply_to=msg_id)
+                await self._send_group_text(group_openid, ack_text, reply_to=msg_id, force_quote=True)
             except Exception as exc:
                 logger.debug("[%s] Failed to send queue ack for group=%s: %s", self._log_tag, group_openid, exc)
 
@@ -3186,14 +3186,18 @@ class QQTransport:
 
     async def _send_text_to(
         self, chat_type: str, target_id: str, content: str, reply_to: Optional[str] = None,
-        keyboard: Optional[InlineKeyboard] = None) -> Receipt:
+        keyboard: Optional[InlineKeyboard] = None, *, force_quote: bool = False) -> Receipt:
         if reply_to and reply_to in self._proactive_msg_ids:
             effective_reply_to, fallback_reason = None, ""
         else:
             effective_reply_to, fallback_reason = self.reply_limiter.resolve_reply_to(reply_to)
             if fallback_reason:
                 logger.info("[%s] %s — sending proactively to %s:%s", self._log_tag, fallback_reason, chat_type, target_id)
-        quote_ref = effective_reply_to if (effective_reply_to and effective_reply_to in self._quote_msg_ids) else None
+        quote_ref = (
+            effective_reply_to
+            if (effective_reply_to and (force_quote or effective_reply_to in self._quote_msg_ids))
+            else None
+        )
         body = self._build_text_body(content, effective_reply_to, quote_ref=quote_ref)
         if effective_reply_to:
             body["msg_id"] = effective_reply_to
@@ -3201,11 +3205,15 @@ class QQTransport:
             body["keyboard"] = keyboard.to_dict()
         return await self._post_message(self._messages_path(chat_type, target_id), body)
 
-    async def _send_c2c_text(self, openid, content, reply_to=None, keyboard=None) -> Receipt:
-        return await self._send_text_to("c2c", openid, content, reply_to, keyboard)
+    async def _send_c2c_text(
+        self, openid, content, reply_to=None, keyboard=None, *, force_quote: bool = False
+    ) -> Receipt:
+        return await self._send_text_to("c2c", openid, content, reply_to, keyboard, force_quote=force_quote)
 
-    async def _send_group_text(self, group_openid, content, reply_to=None, keyboard=None) -> Receipt:
-        return await self._send_text_to("group", group_openid, content, reply_to, keyboard)
+    async def _send_group_text(
+        self, group_openid, content, reply_to=None, keyboard=None, *, force_quote: bool = False
+    ) -> Receipt:
+        return await self._send_text_to("group", group_openid, content, reply_to, keyboard, force_quote=force_quote)
 
     _TEXT_SENDERS = {"c2c": "_send_c2c_text", "group": "_send_group_text", "guild": "_send_guild_text"}
 

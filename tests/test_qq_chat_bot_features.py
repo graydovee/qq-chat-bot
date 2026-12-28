@@ -305,9 +305,9 @@ def _make_transport(tmp_path: Path, *, proactive_extra: dict | None = None) -> t
     async def fake_dispatch(inbound):
         dispatched.append(inbound)
 
-    async def fake_send_group_text(group_id, content, reply_to=None, keyboard=None):
+    async def fake_send_group_text(group_id, content, reply_to=None, keyboard=None, *, force_quote=False):
         del keyboard
-        sent_texts.append((group_id, content, reply_to))
+        sent_texts.append((group_id, content, reply_to, force_quote))
         return Receipt(success=True, message_id=f"sent_{len(sent_texts)}")
 
     transport._dispatch = fake_dispatch
@@ -378,6 +378,7 @@ class TestQQTransportBusyRouting:
             assert len(sent_texts) == 1
             assert sent_texts[0][1] == "收到，手上任务做完回你"
             assert sent_texts[0][2] == "m2"
+            assert sent_texts[0][3] is True
             # Queue ack MUST NOT unlock busy state!
             assert "G1" in transport._active_turns
 
@@ -495,6 +496,49 @@ class TestQQTransportBusyRouting:
         assert t.proactive_judge.config.queue_ack_text == "稍等马上回你"
         assert t.list_member_aliases().get("OWNER_000001") == "主人"
         assert t.permissions.effective_default_mode() == "strict-sandbox"
+
+    def test_queue_ack_sends_message_reference_quote_and_keeps_busy(self, tmp_path):
+        """Queue ack must include QQ message_reference quoting the original @-mention
+        while preserving passive msg_id and never calling mark_idle."""
+        transport, dispatched, _ = _make_transport(tmp_path)
+        transport._markdown_support = False
+        posted_bodies: list[tuple[str, dict]] = []
+
+        async def fake_post(path, body):
+            posted_bodies.append((path, dict(body)))
+            return Receipt(success=True, message_id="ack_mid_1")
+
+        # Restore real _send_group_text and stub only _post_message to inspect exact REST payload
+        transport._send_group_text = QQTransport._send_group_text.__get__(transport, QQTransport)  # type: ignore[method-assign]
+        transport._post_message = fake_post  # type: ignore[method-assign]
+
+        async def _run():
+            await transport._handle_group_message(
+                {"group_openid": "G1"}, "m1", "<@!1900000001> 查一下猎首价格",
+                {"member_openid": "OWNER_000001"}, "2026-12-28T12:00:00Z",
+            )
+            transport.proactive_judge.evaluate_while_busy = mock.AsyncMock(
+                return_value=BusyRelationDecision(
+                    relation="new_topic", confidence=0.95, intent="chat", relevant_seqs=[], reason="新话题"
+                )
+            )
+            await transport._handle_group_message(
+                {"group_openid": "G1"}, "m_quote_2", "<@!1900000001> 晚上吃什么",
+                {"member_openid": "MEMBER_000002"}, "2026-12-28T12:00:05Z",
+            )
+            assert len(dispatched) == 1
+            assert len(posted_bodies) == 1
+            path, body = posted_bodies[0]
+            assert path == "/v2/groups/G1/messages"
+            assert body["content"] == "收到，手上任务做完回你"
+            assert body["msg_id"] == "m_quote_2"
+            assert body["message_reference"] == {"message_id": "m_quote_2"}
+            assert "G1" in transport._active_turns
+            assert transport.proactive_judge.is_busy("G1") is True
+            # Does not pollute _quote_msg_ids for the eventual casual chat reply
+            assert "m_quote_2" not in transport._quote_msg_ids
+
+        asyncio.run(_run())
 
 
 # ── Humanize & ImageDescriber tests ──
