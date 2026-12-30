@@ -16,10 +16,10 @@ from .adapter import (
     extract_receipt_from_send_result,
 )
 from .constants import MAX_MESSAGE_LENGTH
-from .tools import tools_plugin, transports
+from .tools import tools_plugin
 
 try:
-    from hermes_sdk import CliContext, Plugin, Services, SetupContext
+    from hermes_sdk import CliContext, Plugin, Services
     from hermes_sdk.platform import (
         Outbound,
         Platform,
@@ -35,7 +35,6 @@ except ImportError:  # Local Windows dev/test environment without hermes_sdk ins
     HERMES_SDK_AVAILABLE = False
     CliContext = Any  # type: ignore[assignment,misc]
     Services = Any  # type: ignore[assignment,misc]
-    SetupContext = Any  # type: ignore[assignment,misc]
     Outbound = Any  # type: ignore[assignment,misc]
     PlatformSettings = Any  # type: ignore[assignment,misc]
     Receipt = Any  # type: ignore[assignment,misc]
@@ -233,17 +232,6 @@ def _qq_setup(cli_ctx: CliContext) -> None:
 
 plugin = Plugin()
 plugin.include(tools_plugin)
-
-
-@plugin.setup
-def _setup_plugin(ctx: SetupContext):
-    profiles = getattr(ctx.services, "profiles", None)
-    profile_name = str(getattr(profiles, "current", None) or "default")
-
-    def _cleanup() -> None:
-        transports.unregister(profile=profile_name)
-
-    return _cleanup
 
 
 if HERMES_SDK_AVAILABLE:

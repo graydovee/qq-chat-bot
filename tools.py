@@ -160,12 +160,37 @@ transports = TransportRegistry()
 def _profile_from_services(services: Any) -> Optional[str]:
     if services is None:
         return None
+    direct = getattr(services, "profile", None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
     profiles = getattr(services, "profiles", None)
     if profiles is not None:
-        cur = getattr(profiles, "current", None)
-        if cur:
-            return str(cur)
+        for attr in ("active", "current"):
+            val = getattr(profiles, attr, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
     return None
+
+
+def _is_qqbot_call(ctx: Any, event: Any) -> bool:
+    """Return True if *event* or *ctx.session* explicitly identifies the ``qqbot`` platform."""
+    plat = str(getattr(event, "platform", "") or "").strip().lower()
+    if plat == "qqbot":
+        return True
+    if ctx is not None:
+        try:
+            origin = ctx.session.origin
+            if origin is not None and str(getattr(origin, "platform", "") or "").strip().lower() == "qqbot":
+                return True
+        except Exception:
+            pass
+        try:
+            skey = str(getattr(ctx.session, "key", None) or getattr(ctx.session, "session_key", None) or "")
+            if ":qqbot:" in skey:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _get_transport(ctx: Any = None) -> Any:
@@ -783,6 +808,11 @@ def _on_subagent_started(ctx: HookContext, event) -> None:
 def _on_tool_edit_args(ctx: HookContext, event) -> Optional[ModifyArgs]:
     transport = _get_transport(ctx)
     if transport is None or event is None:
+        if transport is None and _is_qqbot_call(ctx, event):
+            logger.warning(
+                "[qq-chat-bot] tool.edit_args skipped: no active QQTransport registered (tool=%s)",
+                getattr(event, "tool_name", ""),
+            )
         return None
     tool_name = str(getattr(event, "tool_name", "") or "")
     if not tool_name:
@@ -829,7 +859,7 @@ def _resolve_group_id_for_context(transport: Any, ctx: Any, event: Any) -> Optio
     skey = str(getattr(event, "session_key", "") or "")
     if not skey and ctx is not None:
         try:
-            skey = str(getattr(ctx.session, "session_key", "") or "")
+            skey = str(getattr(ctx.session, "key", None) or getattr(ctx.session, "session_key", None) or "")
         except Exception:
             skey = ""
     marker = ":qqbot:group:"
@@ -901,6 +931,11 @@ def _on_llm_request(ctx: MiddlewareContext, event: ModelRequest) -> Optional[Rep
     3) ``quick_chat`` turns with no archived results: strip all tools (0 tool schema tokens)."""
     transport = _get_transport(ctx)
     if transport is None or event is None:
+        if transport is None and _is_qqbot_call(ctx, event):
+            logger.warning(
+                "[qq-chat-bot] llm_request skipped: no active QQTransport registered (session=%s)",
+                getattr(event, "session_id", ""),
+            )
         return None
     group_id = _resolve_group_id_for_context(transport, ctx, event)
     if not group_id:
@@ -972,9 +1007,9 @@ def _on_llm_request(ctx: MiddlewareContext, event: ModelRequest) -> Optional[Rep
             patched.pop("tools", None)
             patched.pop("tool_choice", None)
 
-        logger.debug(
-            "[qq-chat-bot] llm_request injected synthetic %s toolcall for group=%s call_id=%s",
-            tool_name, group_id, call_id,
+        logger.info(
+            "[qq-chat-bot] llm_request injected synthetic %s group=%s result_id=%s call_id=%s",
+            tool_name, group_id, rid, call_id,
         )
         return ReplaceRequest(
             request=patched,
@@ -996,8 +1031,8 @@ def _on_llm_request(ctx: MiddlewareContext, event: ModelRequest) -> Optional[Rep
         else:
             patched.pop("tools", None)
             patched.pop("tool_choice", None)
-        logger.debug(
-            "[qq-chat-bot] llm_request exposed read-only %s only for group=%s",
+        logger.info(
+            "[qq-chat-bot] llm_request exposed read-only %s only group=%s",
             _SUBAGENT_RESULT_TOOL_NAME, group_id,
         )
         return ReplaceRequest(
@@ -1009,7 +1044,7 @@ def _on_llm_request(ctx: MiddlewareContext, event: ModelRequest) -> Optional[Rep
     # Branch 3: quick_chat with no archived results -> strip all tools completely
     for key in ("tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"):
         patched.pop(key, None)
-    logger.debug("[qq-chat-bot] llm_request stripped tools for group=%s (turn_tool_mode=none)", group_id)
+    logger.info("[qq-chat-bot] llm_request stripped tools group=%s (turn_tool_mode=none)", group_id)
     return ReplaceRequest(
         request=patched,
         reasoning=EffortEdit(effort="low"),
@@ -1020,6 +1055,11 @@ def _on_llm_request(ctx: MiddlewareContext, event: ModelRequest) -> Optional[Rep
 def _on_tool_before_call(ctx: HookContext, event) -> Optional[ToolBlock]:
     transport = _get_transport(ctx)
     if transport is None or event is None:
+        if transport is None and _is_qqbot_call(ctx, event):
+            logger.warning(
+                "[qq-chat-bot] tool.before_call skipped: no active QQTransport registered (tool=%s)",
+                getattr(event, "tool_name", ""),
+            )
         return None
     tool_name = str(getattr(event, "tool_name", "") or "")
     if not tool_name:

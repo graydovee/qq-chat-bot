@@ -232,7 +232,7 @@ from .image_describer import ImageDescriber, VisionModelConfig
 from .permissions import PermissionManager
 from .proactive_judge import ActiveTurnContext, ProactiveConfig, ProactiveJudge
 from .reply_limiter import ReplyLimiter
-from .tools import transports
+from .tools import _profile_from_services, transports
 from .keyboards import (
     ApprovalRequest, InlineKeyboard, InteractionEvent, approval_button_request_id, build_approval_keyboard,
     build_update_prompt_keyboard, parse_approval_button_data, parse_interaction_event,
@@ -454,8 +454,7 @@ class QQTransport:
         self._authorized: Optional[Callable[..., Awaitable[bool]]] = None
         self._intake_allowed: Optional[Callable[..., Awaitable[bool]]] = None
 
-        profiles = getattr(services, "profiles", None) if services is not None else None
-        self._profile_name = str(getattr(profiles, "current", None) or "default")
+        self._profile_name = _profile_from_services(services) or "default"
 
         raw_extra = getattr(settings, "extra", None) or {}
         extra = _thaw_extra(raw_extra) if isinstance(raw_extra, Mapping) else {}

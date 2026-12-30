@@ -32,7 +32,9 @@ def test_sdk_plugin_declarations():
         "qq_get_subagent_result",
         "qq_list_groups",
     }
-    assert plugin.initializer is not None
+    # Transport registration/unregistration is owned exclusively by QQTransport.connect/disconnect;
+    # @plugin.setup must NOT register a teardown that clears live transports on force rediscovery.
+    assert plugin.initializer is None
 
 
 def test_platform_hint_keeps_core_bytes():

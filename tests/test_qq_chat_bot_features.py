@@ -1529,3 +1529,122 @@ class TestDirectAgyAndMiddleware:
             asyncio.run(_run_dummy())
         finally:
             unregister_agent_runner("dummy-codex")
+
+
+    def test_plugin_reload_preserves_live_transport_and_warns_when_unregistered(self, tmp_path, caplog):
+        """Plugin re-activation/reload must NOT unregister an active QQTransport;
+        only QQTransport.disconnect() owns unregistration, and missing transport logs a warning."""
+        import importlib
+        import logging
+        from types import SimpleNamespace
+
+        tools_mod = _load_pkg_module("tools")
+        _on_llm_request = tools_mod._on_llm_request
+        _on_tool_before_call = tools_mod._on_tool_before_call
+        _on_tool_edit_args = tools_mod._on_tool_edit_args
+        transports = tools_mod.transports
+
+        # 1) Root plugin must not register a setup teardown that clears live transports on reload.
+        root_pkg = importlib.import_module("qqbot_plugin")
+        assert getattr(root_pkg.plugin, "initializer", None) is None
+
+        transport, _, _ = _make_transport(tmp_path)
+        transports.register(transport, profile="default")
+        try:
+            transport.permissions.reset_turn_actors("G_RELOAD", "MEMBER_000002", session_id="sid_reload")
+            transport.record_subagent_result(
+                "G_RELOAD",
+                goal="查项链",
+                status="completed",
+                result="魔像圣符 +47 精魂 +2 近战",
+                result_id="sub_reload01",
+            )
+            transport.set_turn_tool_mode("G_RELOAD", "none")
+
+            ctx = SimpleNamespace(
+                services=SimpleNamespace(profile="default", profiles=SimpleNamespace(active="default")),
+                session=SimpleNamespace(session_id="sid_reload", origin=None, key="agent:main:qqbot:group:G_RELOAD"),
+            )
+            llm_ev = SimpleNamespace(
+                session_id="sid_reload",
+                platform="qqbot",
+                request={
+                    "model": "gpt-6.3-astra",
+                    "messages": [{"role": "user", "content": "这个项链怎么样"}],
+                    "tools": [{"type": "function", "function": {"name": "terminal", "parameters": {}}}],
+                },
+            )
+            rep = _on_llm_request(ctx, llm_ev)
+            assert rep is not None
+            assert rep.request["tool_choice"] == "none"
+            assert len(rep.request["messages"]) == 3
+            assert "sub_reload01" in rep.request["messages"][-1]["content"]
+
+            block = _on_tool_before_call(ctx, SimpleNamespace(tool_name="terminal", args={"command": "ls"}, session_id="sid_reload", platform="qqbot"))
+            assert block is not None
+
+            # Simulate real disconnect unregistering transport -> subsequent qqbot calls emit WARNING.
+            transports.unregister(transport, profile="default")
+            with caplog.at_level(logging.WARNING, logger=tools_mod.logger.name):
+                assert _on_llm_request(ctx, llm_ev) is None
+                assert _on_tool_before_call(ctx, SimpleNamespace(tool_name="terminal", args={"command": "ls"}, session_id="sid_reload", platform="qqbot")) is None
+                assert _on_tool_edit_args(ctx, SimpleNamespace(tool_name="terminal", args={"command": "ls"}, session_id="sid_reload", platform="qqbot")) is None
+            warn_text = "\n".join(rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING)
+            assert "llm_request skipped: no active QQTransport registered" in warn_text
+            assert "tool.before_call skipped: no active QQTransport registered" in warn_text
+            assert "tool.edit_args skipped: no active QQTransport registered" in warn_text
+        finally:
+            transports.unregister(transport, profile="default")
+
+
+    def test_profile_from_services_prefers_sdk_profile_and_active(self, tmp_path):
+        """Both tools._profile_from_services and QQTransport honor hermes_sdk Services.profile / Profiles.active."""
+        from types import SimpleNamespace
+
+        adapter_mod = _load_pkg_module("adapter")
+        tools_mod = _load_pkg_module("tools")
+        QQTransport = adapter_mod.QQTransport
+        _get_transport = tools_mod._get_transport
+        _profile_from_services = tools_mod._profile_from_services
+        transports = tools_mod.transports
+
+        assert _profile_from_services(SimpleNamespace(profile="work")) == "work"
+        assert _profile_from_services(SimpleNamespace(profiles=SimpleNamespace(active="staging"))) == "staging"
+        assert _profile_from_services(SimpleNamespace(profiles=SimpleNamespace(current="legacy"))) == "legacy"
+
+        work_services = SimpleNamespace(profile="work", profiles=SimpleNamespace(active="work", names=("default", "work")))
+        t_default, _, _ = _make_transport(tmp_path / "d")
+        t_work = QQTransport(
+            SimpleNamespace(enabled=True, extra={"app_id": "a", "client_secret": "s"}),
+            services=work_services,
+        )
+        assert t_work._profile_name == "work"
+
+        transports.register(t_default, profile="default")
+        transports.register(t_work, profile="work")
+        try:
+            assert _get_transport(SimpleNamespace(services=work_services)) is t_work
+            assert _get_transport(SimpleNamespace(services=SimpleNamespace(profile="default"))) is t_default
+        finally:
+            transports.unregister(t_default, profile="default")
+            transports.unregister(t_work, profile="work")
+
+
+    def test_resolve_group_id_for_context_uses_session_service_key(self, tmp_path):
+        """_resolve_group_id_for_context falls back to hermes_sdk SessionService.key when origin/sessions.json are absent."""
+        from types import SimpleNamespace
+
+        tools_mod = _load_pkg_module("tools")
+        _resolve_group_id_for_context = tools_mod._resolve_group_id_for_context
+
+        transport, _, _ = _make_transport(tmp_path)
+        ctx = SimpleNamespace(
+            session=SimpleNamespace(
+                session_id="sid_unknown",
+                origin=None,
+                key="agent:main:qqbot:group:G_FROM_SDK_KEY",
+            )
+        )
+        event = SimpleNamespace(session_id="sid_unknown")
+        assert _resolve_group_id_for_context(transport, ctx, event) == "G_FROM_SDK_KEY"
+
