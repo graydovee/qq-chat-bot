@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -58,6 +59,14 @@ def _atomic_fsync_json_write(path: Path, payload: Any) -> None:
         raise
 
 
+@dataclass
+class _RunningExec:
+    """Per-invocation subprocess handle and isolated cancellation flag."""
+
+    proc: asyncio.subprocess.Process
+    cancelled: bool = False
+
+
 class AgyAgentRunner(ExternalAgentRunner):
     """AGY backend implementing ``ExternalAgentRunner`` with rolling ``-r`` reuse."""
 
@@ -91,10 +100,8 @@ class AgyAgentRunner(ExternalAgentRunner):
             or DEFAULT_SANDBOX_CONTAINER_WORKDIR
         )
 
-        # group_id -> currently running asyncio.subprocess.Process
-        self._running_procs: dict[str, asyncio.subprocess.Process] = {}
-        # group_id -> marked cancelled by followup interrupt or /stop
-        self._cancelled_groups: set[str] = set()
+        # group_id -> currently running subprocess handle (per-invocation cancel isolation)
+        self._running_execs: dict[str, _RunningExec] = {}
         # (group_id, tier) -> WarmSessionRecord ("sandbox" | "host") for THIS backend only
         self._sessions: dict[tuple[str, str], WarmSessionRecord] = {}
         # Preserved persisted entries belonging to other backends (never mixed, never clobbered)
@@ -289,24 +296,24 @@ class AgyAgentRunner(ExternalAgentRunner):
             self._save_state()
 
     def is_running(self, group_id: str) -> bool:
-        proc = self._running_procs.get(group_id)
-        return proc is not None and proc.returncode is None
+        state = self._running_execs.get(group_id)
+        return state is not None and state.proc.returncode is None
 
     def cancel_sync(self, group_id: str) -> bool:
         """Synchronous cancellation helper for non-async callers."""
         if not group_id:
             return False
-        proc = self._running_procs.get(group_id)
-        if proc is None or proc.returncode is not None:
+        state = self._running_execs.get(group_id)
+        if state is None or state.proc.returncode is not None:
             return False
-        self._cancelled_groups.add(group_id)
+        state.cancelled = True
         try:
-            proc.terminate()
+            state.proc.terminate()
         except ProcessLookupError:
             return False
         except Exception:
             with contextlib.suppress(Exception):
-                proc.kill()
+                state.proc.kill()
         return True
 
     async def cancel(self, group_id: str) -> bool:
@@ -501,7 +508,8 @@ class AgyAgentRunner(ExternalAgentRunner):
         except OSError as exc:
             return AgentRunResult(ok=False, error=f"启动 AGY 失败: {exc}", backend=self.backend_name)
 
-        self._running_procs[group_id] = proc
+        exec_state = _RunningExec(proc=proc)
+        self._running_execs[group_id] = exec_state
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 proc.communicate(),
@@ -524,18 +532,22 @@ class AgyAgentRunner(ExternalAgentRunner):
                 timed_out=True,
             )
         except asyncio.CancelledError:
-            self._cancelled_groups.add(group_id)
+            exec_state.cancelled = True
             with contextlib.suppress(Exception):
                 proc.terminate()
-            with contextlib.suppress(Exception):
+            try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
             raise
         finally:
-            if self._running_procs.get(group_id) is proc:
-                self._running_procs.pop(group_id, None)
+            if self._running_execs.get(group_id) is exec_state:
+                self._running_execs.pop(group_id, None)
 
-        if group_id in self._cancelled_groups:
-            self._cancelled_groups.discard(group_id)
+        if exec_state.cancelled:
             return AgentRunResult(ok=False, cancelled=True, error="cancelled", backend=self.backend_name)
 
         stdout_text = stdout_bytes.decode("utf-8", errors="replace") if stdout_bytes else ""
@@ -576,7 +588,6 @@ class AgyAgentRunner(ExternalAgentRunner):
 
         if self.is_running(group_id):
             await self.cancel(group_id)
-        self._cancelled_groups.discard(group_id)
 
         argv = self.build_argv(
             prompt,

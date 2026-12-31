@@ -1648,3 +1648,175 @@ class TestDirectAgyAndMiddleware:
         event = SimpleNamespace(session_id="sid_unknown")
         assert _resolve_group_id_for_context(transport, ctx, event) == "G_FROM_SDK_KEY"
 
+
+    def test_agy_followup_cancel_does_not_poison_replacement_run(self, tmp_path):
+        """Regression test for the 2026-12-31 10:27 race:
+        Task 1 receives CancelledError AFTER Task 2 has already started running.
+        Per-invocation cancellation isolation ensures Task 2 completes ok=True (not cancelled=True)."""
+        agy_mod = _load_pkg_module("agy_runner")
+        AgyAgentRunner = agy_mod.AgyAgentRunner
+
+        runner = AgyAgentRunner(state_path=tmp_path / "sessions.json")
+        t2_started = asyncio.Event()
+        allow_t1_unwind = asyncio.Event()
+        allow_t2_finish = asyncio.Event()
+        procs: list[object] = []
+
+        class _FakeProc:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.returncode: int | None = None
+                self.terminated = False
+                self.killed = False
+                self._wait_evt = asyncio.Event()
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+                self._wait_evt.set()
+
+            async def wait(self) -> int:
+                if self.idx == 1:
+                    await allow_t1_unwind.wait()
+                self.returncode = -15 if self.returncode is None else self.returncode
+                return self.returncode
+
+            async def communicate(self):
+                if self.idx == 1:
+                    await asyncio.sleep(60)
+                    return b"", b""
+                t2_started.set()
+                await allow_t2_finish.wait()
+                self.returncode = 0
+                payload = json.dumps({
+                    "status": "SUCCESS",
+                    "conversation_id": "11111111-2222-3333-4444-555555555555",
+                    "result": "怒火上限与荣耀机制核实结论",
+                    "num_turns": 2,
+                    "usage": {"input_tokens": 1200, "cache_read_tokens": 800},
+                }).encode("utf-8")
+                return payload, b""
+
+        async def _fake_exec(*argv, **kwargs):
+            p = _FakeProc(len(procs) + 1)
+            procs.append(p)
+            return p
+
+        async def _scenario():
+            with mock.patch.object(agy_mod.asyncio, "create_subprocess_exec", side_effect=_fake_exec):
+                t1 = asyncio.create_task(runner.run("G_RACE", "第一条问题", is_pure_admin=False))
+                while len(procs) < 1:
+                    await asyncio.sleep(0.01)
+
+                # Cancel Task 1 (schedules CancelledError) and immediately launch Task 2 BEFORE Task 1 unwinds
+                runner.cancel_sync("G_RACE")
+                t1.cancel()
+                t2 = asyncio.create_task(runner.run("G_RACE", "第一条+怒火上限补充", is_pure_admin=False))
+                await asyncio.wait_for(t2_started.wait(), timeout=2.0)
+
+                # Now let Task 1 finish its CancelledError handler while Task 2 is actively running
+                allow_t1_unwind.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await t1
+
+                # Now let Task 2 finish cleanly — it MUST NOT be falsely marked cancelled!
+                allow_t2_finish.set()
+                res2 = await asyncio.wait_for(t2, timeout=2.0)
+                assert res2.ok is True
+                assert res2.cancelled is False
+                assert "怒火上限与荣耀机制核实结论" in res2.text
+                assert procs[0].terminated is True
+                assert procs[1].terminated is False
+
+        asyncio.run(_scenario())
+
+
+    def test_cancel_inflight_agent_async_awaits_task_settlement(self, tmp_path):
+        """_cancel_inflight_agent_async awaits the cancelled AGY task so cleanup finishes
+        before the followup task starts."""
+        transport, _, _ = _make_transport(tmp_path)
+        events: list[str] = []
+
+        async def _slow_cleanup():
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)
+                events.append("old_cleaned_up")
+                raise
+
+        async def _scenario():
+            task = asyncio.create_task(_slow_cleanup())
+            transport._agy_tasks["G_SETTLE"] = task
+            await asyncio.sleep(0.01)
+
+            cancelled = await transport._cancel_inflight_agent_async("G_SETTLE")
+            events.append("new_starts")
+            assert cancelled is True
+            assert task.done()
+            assert events == ["old_cleaned_up", "new_starts"]
+
+        asyncio.run(_scenario())
+
+
+    def test_orphaned_cancelled_agy_releases_busy_lock_and_drains_queue(self, tmp_path):
+        """If _run_agy_and_polish returns res.cancelled with no replacement task, it releases
+        the group's busy lock and drains queued turns; if replaced by a followup, it leaves
+        the new turn untouched."""
+        ar_mod = _load_pkg_module("agent_runner")
+        AgentRunResult = ar_mod.AgentRunResult
+
+        transport, dispatched, _ = _make_transport(tmp_path)
+        transport._agent_runner = mock.MagicMock()
+        transport._agent_runner.backend_name = "agy"
+
+        async def _cancelled_run(*args, **kwargs):
+            return AgentRunResult(ok=False, cancelled=True, error="cancelled", backend="agy")
+
+        transport._agent_runner.run = mock.AsyncMock(side_effect=_cancelled_run)
+        transport._drain_next_queued_turn = mock.AsyncMock()
+
+        async def _scenario():
+            # Case A: Orphaned cancellation (no replacement task) -> busy lock MUST be released
+            transport._active_turns["G_ORPHAN"] = pj_mod.ActiveTurnContext(
+                turn_id="t1", group_id="G_ORPHAN", msg_id="m_orphan",
+                speaker_id="U1", speaker_label="U1", trigger_text="q1",
+            )
+            transport.proactive_judge.mark_busy("G_ORPHAN")
+            await transport._run_agy_and_polish(
+                d={"group_openid": "G_ORPHAN"}, group_openid="G_ORPHAN", msg_id="m_orphan",
+                member="U1", speaker_label="U1", timestamp="2026-12-31T10:27:00Z",
+                agy_user_text="q1", prior_context_text="", final_text="q1",
+                agy_image_paths=[], non_image_attachments=None,
+                is_pure_admin=False, is_followup=False,
+            )
+            assert "G_ORPHAN" not in transport._active_turns
+            assert transport.proactive_judge.is_busy("G_ORPHAN") is False
+            transport._drain_next_queued_turn.assert_awaited_once_with("G_ORPHAN")
+            assert len(dispatched) == 0
+
+            # Case B: Replaced by a newer followup turn (different msg_id) -> MUST NOT clear new turn
+            transport._drain_next_queued_turn.reset_mock()
+            transport._active_turns["G_ORPHAN"] = pj_mod.ActiveTurnContext(
+                turn_id="t2", group_id="G_ORPHAN", msg_id="m_newer_followup",
+                speaker_id="U1", speaker_label="U1", trigger_text="q1+q2",
+            )
+            transport.proactive_judge.mark_busy("G_ORPHAN")
+            await transport._run_agy_and_polish(
+                d={"group_openid": "G_ORPHAN"}, group_openid="G_ORPHAN", msg_id="m_old_cancelled",
+                member="U1", speaker_label="U1", timestamp="2026-12-31T10:26:00Z",
+                agy_user_text="q1", prior_context_text="", final_text="q1",
+                agy_image_paths=[], non_image_attachments=None,
+                is_pure_admin=False, is_followup=False,
+            )
+            assert "G_ORPHAN" in transport._active_turns
+            assert transport._active_turns["G_ORPHAN"].msg_id == "m_newer_followup"
+            assert transport.proactive_judge.is_busy("G_ORPHAN") is True
+            transport._drain_next_queued_turn.assert_not_awaited()
+
+        asyncio.run(_scenario())
+
+

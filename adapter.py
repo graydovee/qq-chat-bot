@@ -998,6 +998,8 @@ class QQTransport:
         if task is not None and not task.done():
             task.cancel()
             cancelled = True
+            with contextlib.suppress(Exception):
+                await asyncio.wait({task}, timeout=3.5)
         if clear_conversation:
             self._agent_runner.clear_conversation(group_id)
         return cancelled
@@ -3100,7 +3102,29 @@ class QQTransport:
             if self._agy_tasks.get(group_openid) is cur_task:
                 self._agy_tasks.pop(group_openid, None)
 
-        if res.cancelled or self._shutting_down:
+        if self._shutting_down:
+            return
+        if res.cancelled:
+            # Safety net: if no replacement AGY task took over and this cancelled turn is still
+            # the group's active turn, release the busy lock so the group can never wedge permanently.
+            active_turn = self._active_turns.get(group_openid)
+            still_owner = (
+                group_openid not in self._agy_tasks
+                and active_turn is not None
+                and active_turn.msg_id == msg_id
+            )
+            if still_owner:
+                logger.info(
+                    "[%s] Releasing busy state after orphaned AGY cancellation group=%s msg_id=%s",
+                    self._log_tag, group_openid, msg_id,
+                )
+                self._active_turns.pop(group_openid, None)
+                self._active_turn_meta.pop(group_openid, None)
+                self.clear_turn_tool_mode(group_openid)
+                self.proactive_judge.mark_idle(group_openid)
+                self.permissions.clear_turn_actors(group_openid)
+                self._save_recovery_state()
+                await self._drain_next_queued_turn(group_openid)
             return
 
         if not polish_with_main:
